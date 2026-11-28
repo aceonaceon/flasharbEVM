@@ -104,7 +104,8 @@ CREATE INDEX IF NOT EXISTS rival_ts ON rival_arbs(ts);
 CREATE TABLE IF NOT EXISTS rival_sampling (
   hour INTEGER PRIMARY KEY, seen INTEGER NOT NULL, sampled INTEGER NOT NULL, arbs INTEGER NOT NULL, rate REAL NOT NULL
 );
--- ETH price about once a minute, to line rival profits up against volatility.
+-- Native token price (ETH; WBNB on BSC, WPOL on Polygon: the `tokens.weth` of each chain)
+-- about once a minute, to line rival profits up against volatility. Column name kept short.
 CREATE TABLE IF NOT EXISTS price_ticks (ts INTEGER PRIMARY KEY, eth_usd REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS closer_txs (
   tx TEXT PRIMARY KEY, opp_id INTEGER NOT NULL, from_addr TEXT NOT NULL,

@@ -25,7 +25,8 @@ pub struct Config {
 /// receipt read, so the hourly budget is what this costs on a rate-limited free RPC.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RivalsCfg {
-    #[serde(default = "default_true")]
+    /// Off unless a chain's config turns it on: each read is an extra call on a free RPC.
+    #[serde(default)]
     pub enabled: bool,
     /// Receipt reads per hour at most (600/h is 1 request every 6 s).
     #[serde(default = "default_rival_budget")]
@@ -38,7 +39,7 @@ fn default_rival_budget() -> u64 {
 
 impl Default for RivalsCfg {
     fn default() -> Self {
-        Self { enabled: true, max_lookups_per_hour: default_rival_budget() }
+        Self { enabled: false, max_lookups_per_hour: default_rival_budget() }
     }
 }
 

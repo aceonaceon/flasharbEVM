@@ -337,7 +337,8 @@ impl Runner {
 
     /// Fetch, classify, detect and record one block range. Returns the number of events.
     async fn process(&mut self, span: BlockSpan) -> Result<u64> {
-        let logs = self.rpc.pool_logs(span.from, span.to).await?;
+        let topics = events::log_topics(self.cfg.rivals.enabled);
+        let logs = self.rpc.pool_logs(span.from, span.to, &topics).await?;
         if self.cfg.rivals.enabled && self.det.recording {
             self.queue_rivals(&logs, &span)?;
         }
@@ -420,7 +421,7 @@ impl Runner {
                 r.queue.push_back((c, ts));
             }
         }
-        // ETH price about once a minute, for the volatility side of the analysis.
+        // Native token price (`tokens.weth`) about once a minute, for the volatility side.
         let ts = span.to_ts as i64;
         if ts - r.last_tick >= 60 {
             if let Some(p) = self.det.oracle.usd_per_raw(self.cfg.tokens.weth) {

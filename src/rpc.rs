@@ -2,7 +2,7 @@
 //! and Multicall3 batching. Read-only: there is no signer anywhere in this crate.
 
 use crate::config::RpcCfg;
-use crate::events::TOPICS;
+
 use alloy::primitives::{address, Address, Bytes, B256};
 use alloy::providers::{DynProvider, Provider, ProviderBuilder};
 use alloy::rpc::types::{Block, Filter, Log, TransactionReceipt, TransactionRequest};
@@ -201,13 +201,13 @@ impl Rpc {
     }
 
     /// All tracked pool logs in [from, to], splitting the range when the provider objects.
-    pub async fn pool_logs(&self, from: u64, to: u64) -> Result<Vec<Log>> {
+    pub async fn pool_logs(&self, from: u64, to: u64, topics: &[B256]) -> Result<Vec<Log>> {
         let mut out = Vec::new();
         let mut start = from;
         while start <= to {
             let range = *self.log_range.lock().await;
             let end = (start + range - 1).min(to);
-            let filter = Filter::new().from_block(start).to_block(end).event_signature(TOPICS.to_vec());
+            let filter = Filter::new().from_block(start).to_block(end).event_signature(topics.to_vec());
             let res = self
                 .retry("getLogs", || async { Ok(self.provider.get_logs(&filter).await?) })
                 .await;
