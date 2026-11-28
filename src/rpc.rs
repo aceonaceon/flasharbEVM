@@ -268,6 +268,14 @@ impl Rpc {
         Ok(receipt.map(|r| (r.from, r)))
     }
 
+    /// One receipt as plain JSON (chain-specific tx types break alloy's typed receipt).
+    pub async fn raw_receipt(&self, hash: B256) -> Result<Option<serde_json::Value>> {
+        self.retry("getReceipt", || async {
+            Ok(self.provider.raw_request("eth_getTransactionReceipt".into(), (format!("{hash:#x}"),)).await?)
+        })
+        .await
+    }
+
     /// Every receipt in one block, as (succeeded, emitted_logs, gas_used). Read as plain
     /// JSON because chain-specific tx types (Arbitrum 0x6a, OP-stack 0x7e) do not decode
     /// into alloy's Ethereum receipt type.

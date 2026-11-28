@@ -10,6 +10,7 @@ mod ledger;
 mod pools;
 mod price;
 mod report;
+mod rivals;
 mod rpc;
 mod web;
 
@@ -72,6 +73,8 @@ impl BlockSpan {
 const RESOLVE_BATCH: usize = 100;
 /// Competitor tx lookups per loop iteration.
 const ENRICH_PER_LOOP: usize = 3;
+/// Rival receipts read per loop; the hourly budget in config is the real limit.
+const RIVALS_PER_LOOP: usize = 2;
 
 fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
@@ -131,6 +134,32 @@ struct Runner {
     enrich_queue: VecDeque<(i64, B256)>,
     enrich_done: u64,
     base_fee_cache: HashMap<u64, u128>,
+    rivals: RivalSampler,
+}
+
+/// Picks which multi-swap txs get a receipt read, within an hourly budget.
+/// Sampling is by tx hash at a rate set from last hour's volume, so every
+/// part of the hour is equally likely to be sampled and totals can be scaled up.
+struct RivalSampler {
+    queue: VecDeque<(rivals::Candidate, i64)>,
+    hour: i64,
+    rate: f64,
+    seen: u64,
+    sampled: u64,
+    arbs: u64,
+    last_tick: i64,
+}
+
+impl RivalSampler {
+    fn new() -> Self {
+        Self { queue: VecDeque::new(), hour: 0, rate: 1.0, seen: 0, sampled: 0, arbs: 0, last_tick: 0 }
+    }
+
+    /// Hash-based coin flip: the first 8 bytes of the tx hash as a fraction of u64::MAX.
+    fn keep(tx: &B256, rate: f64) -> bool {
+        let x = u64::from_be_bytes(tx.0[..8].try_into().unwrap()) as f64 / u64::MAX as f64;
+        x < rate
+    }
 }
 
 async fn run(cfg: Config) -> Result<()> {
@@ -186,6 +215,7 @@ async fn run(cfg: Config) -> Result<()> {
         enrich_queue: VecDeque::new(),
         enrich_done,
         base_fee_cache: HashMap::new(),
+        rivals: RivalSampler::new(),
     };
     r.main_loop().await
 }
@@ -243,6 +273,7 @@ impl Runner {
             };
             if next > latest {
                 self.enrich().await;
+                self.read_rivals().await;
                 tokio::time::sleep(poll).await;
                 continue;
             }
@@ -276,6 +307,7 @@ impl Runner {
             }
             next = to + 1;
             self.enrich().await;
+            self.read_rivals().await;
 
             if last_log.elapsed() > Duration::from_secs(60) {
                 info!(
@@ -306,6 +338,9 @@ impl Runner {
     /// Fetch, classify, detect and record one block range. Returns the number of events.
     async fn process(&mut self, span: BlockSpan) -> Result<u64> {
         let logs = self.rpc.pool_logs(span.from, span.to).await?;
+        if self.cfg.rivals.enabled && self.det.recording {
+            self.queue_rivals(&logs, &span)?;
+        }
         let mut evs: Vec<_> = logs.iter().filter_map(events::decode).collect();
         evs.sort_by_key(|e| (e.block, e.tx_index, e.log_index));
 
@@ -360,6 +395,78 @@ impl Runner {
         Ok(evs.len() as u64)
     }
 
+    /// Sample this range's multi-swap txs for receipt reads, and roll the hourly counters.
+    fn queue_rivals(&mut self, logs: &[alloy::rpc::types::Log], span: &BlockSpan) -> Result<()> {
+        let budget = self.cfg.rivals.max_lookups_per_hour.max(1) as f64;
+        let r = &mut self.rivals;
+        let hour = span.to_ts as i64 / 3600;
+        if hour != r.hour {
+            if r.hour != 0 {
+                self.ledger.bump_rival_sampling(r.hour, r.seen, r.sampled, r.arbs, r.rate)?;
+                // Aim the next hour at ~90% of the budget given this hour's volume.
+                r.rate = if r.seen == 0 { 1.0 } else { (0.9 * budget / r.seen as f64).min(1.0) };
+            }
+            r.hour = hour;
+            r.seen = 0;
+            r.sampled = 0;
+            r.arbs = 0;
+        }
+        for c in rivals::candidates(logs) {
+            r.seen += 1;
+            let room = (r.sampled as f64) < budget && r.queue.len() < 2_000;
+            if room && RivalSampler::keep(&c.tx, r.rate) {
+                r.sampled += 1;
+                let ts = span.ts_of(c.block) as i64;
+                r.queue.push_back((c, ts));
+            }
+        }
+        // ETH price about once a minute, for the volatility side of the analysis.
+        let ts = span.to_ts as i64;
+        if ts - r.last_tick >= 60 {
+            if let Some(p) = self.det.oracle.usd_per_raw(self.cfg.tokens.weth) {
+                self.ledger.insert_price_tick(ts, p * 1e18)?;
+                r.last_tick = ts;
+            }
+        }
+        Ok(())
+    }
+
+    async fn base_fee(&mut self, block: u64) -> Result<u128> {
+        if let Some(b) = self.base_fee_cache.get(&block) {
+            return Ok(*b);
+        }
+        let b = self.rpc.block(block).await?.header.base_fee_per_gas.unwrap_or(0) as u128;
+        if self.base_fee_cache.len() > 10_000 {
+            self.base_fee_cache.clear();
+        }
+        self.base_fee_cache.insert(block, b);
+        Ok(b)
+    }
+
+    /// Read a few sampled rival receipts and record the profitable cycles.
+    async fn read_rivals(&mut self) {
+        for _ in 0..RIVALS_PER_LOOP {
+            let Some((c, ts)) = self.rivals.queue.pop_front() else { return };
+            match self.read_rival(&c, ts).await {
+                Ok(true) => self.rivals.arbs += 1,
+                Ok(false) => {}
+                Err(e) => warn!(error = %e, tx = %c.tx, "rival receipt lookup failed"),
+            }
+        }
+    }
+
+    async fn read_rival(&mut self, c: &rivals::Candidate, ts: i64) -> Result<bool> {
+        let Some(rc) = self.rpc.raw_receipt(c.tx).await? else { return Ok(false) };
+        let base_fee = self.base_fee(c.block).await?;
+        match rivals::analyze(&rc, c, base_fee, &self.det.oracle, self.cfg.tokens.weth) {
+            Some(a) => {
+                self.ledger.insert_rival_arb(&a, ts)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// Look up a few competitor arbitrage txs: who sent them and what they paid.
     async fn enrich(&mut self) {
         for _ in 0..ENRICH_PER_LOOP {
@@ -374,17 +481,7 @@ impl Runner {
     async fn enrich_one(&mut self, opp_id: i64, hash: B256) -> Result<()> {
         let Some((from, rc)) = self.rpc.tx_and_receipt(hash).await? else { return Ok(()) };
         let block = rc.block_number.unwrap_or_default();
-        let base_fee = match self.base_fee_cache.get(&block) {
-            Some(b) => *b,
-            None => {
-                let b = self.rpc.block(block).await?.header.base_fee_per_gas.unwrap_or(0) as u128;
-                if self.base_fee_cache.len() > 10_000 {
-                    self.base_fee_cache.clear();
-                }
-                self.base_fee_cache.insert(block, b);
-                b
-            }
-        };
+        let base_fee = self.base_fee(block).await?;
         let egp = rc.effective_gas_price;
         let gas = rc.gas_used;
         let priority_wei = egp.saturating_sub(base_fee) as f64 * gas as f64;

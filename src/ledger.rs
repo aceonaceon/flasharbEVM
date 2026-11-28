@@ -92,6 +92,20 @@ CREATE TABLE IF NOT EXISTS opportunities (
   recorded_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS opp_open_block ON opportunities(open_block);
+-- Profitable cycles other bots actually landed, read from their receipts (sampled).
+CREATE TABLE IF NOT EXISTS rival_arbs (
+  tx TEXT PRIMARY KEY, block INTEGER NOT NULL, tx_index INTEGER NOT NULL, ts INTEGER NOT NULL,
+  from_addr TEXT NOT NULL, bot TEXT NOT NULL, payout TEXT, swaps INTEGER NOT NULL, venues TEXT NOT NULL,
+  gas_used INTEGER NOT NULL, effective_gas_price TEXT NOT NULL,
+  profit_usd REAL NOT NULL, fee_usd REAL NOT NULL, tip_usd REAL NOT NULL, unpriced INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rival_ts ON rival_arbs(ts);
+-- Per hour: multi-swap txs seen, how many receipts we read, and the sampling rate used.
+CREATE TABLE IF NOT EXISTS rival_sampling (
+  hour INTEGER PRIMARY KEY, seen INTEGER NOT NULL, sampled INTEGER NOT NULL, arbs INTEGER NOT NULL, rate REAL NOT NULL
+);
+-- ETH price about once a minute, to line rival profits up against volatility.
+CREATE TABLE IF NOT EXISTS price_ticks (ts INTEGER PRIMARY KEY, eth_usd REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS closer_txs (
   tx TEXT PRIMARY KEY, opp_id INTEGER NOT NULL, from_addr TEXT NOT NULL,
   gas_used INTEGER NOT NULL, effective_gas_price TEXT NOT NULL, base_fee TEXT NOT NULL,
@@ -170,7 +184,8 @@ impl Ledger {
     pub fn reset(&self) -> Result<()> {
         self.conn.execute_batch(
             "DELETE FROM pools; DELETE FROM unknown_factories; DELETE FROM coverage;
-             DELETE FROM opportunities; DELETE FROM closer_txs; DELETE FROM block_stats; DELETE FROM meta;",
+             DELETE FROM opportunities; DELETE FROM closer_txs; DELETE FROM block_stats; DELETE FROM meta;
+             DELETE FROM rival_arbs; DELETE FROM rival_sampling; DELETE FROM price_ticks;",
         )?;
         Ok(())
     }
@@ -314,6 +329,48 @@ impl Ledger {
             "INSERT OR REPLACE INTO block_stats(block,txs,calls,reverted,gas,reverted_gas) VALUES(?1,?2,?3,?4,?5,?6)",
             params![b.block as i64, b.txs as i64, b.calls as i64, b.reverted as i64, b.gas as i64, b.reverted_gas as i64],
         )?;
+        Ok(())
+    }
+
+    pub fn insert_rival_arb(&self, a: &crate::rivals::RivalArb, ts: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO rival_arbs(tx,block,tx_index,ts,from_addr,bot,payout,swaps,venues,gas_used,
+               effective_gas_price,profit_usd,fee_usd,tip_usd,unpriced)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            params![
+                s(a.tx),
+                a.block as i64,
+                a.tx_index as i64,
+                ts,
+                s(a.from),
+                s(a.to),
+                a.payout.map(s),
+                a.swaps,
+                a.venues,
+                a.gas_used as i64,
+                a.effective_gas_price.to_string(),
+                a.profit_usd,
+                a.fee_usd,
+                a.tip_usd,
+                a.unpriced
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Add to one hour's sampling counters.
+    pub fn bump_rival_sampling(&self, hour: i64, seen: u64, sampled: u64, arbs: u64, rate: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO rival_sampling(hour,seen,sampled,arbs,rate) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(hour) DO UPDATE SET seen=seen+excluded.seen, sampled=sampled+excluded.sampled,
+               arbs=arbs+excluded.arbs, rate=excluded.rate",
+            params![hour, seen as i64, sampled as i64, arbs as i64, rate],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_price_tick(&self, ts: i64, eth_usd: f64) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO price_ticks(ts,eth_usd) VALUES(?1,?2)", params![ts, eth_usd])?;
         Ok(())
     }
 

@@ -17,6 +17,29 @@ pub struct Config {
     pub discovery: DiscoveryCfg,
     #[serde(default)]
     pub chain: ChainCfg,
+    #[serde(default)]
+    pub rivals: RivalsCfg,
+}
+
+/// Sampling of other bots' realized arbitrage (see `rivals.rs`). Each lookup is one
+/// receipt read, so the hourly budget is what this costs on a rate-limited free RPC.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RivalsCfg {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Receipt reads per hour at most (600/h is 1 request every 6 s).
+    #[serde(default = "default_rival_budget")]
+    pub max_lookups_per_hour: u64,
+}
+
+fn default_rival_budget() -> u64 {
+    600
+}
+
+impl Default for RivalsCfg {
+    fn default() -> Self {
+        Self { enabled: true, max_lookups_per_hour: default_rival_budget() }
+    }
 }
 
 /// Which chain this instance watches; only used for labels and explorer links.
