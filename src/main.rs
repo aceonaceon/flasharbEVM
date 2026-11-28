@@ -187,7 +187,13 @@ async fn run(cfg: Config) -> Result<()> {
     }
     let mut classified = HashSet::new();
     let mut rejected_factory = HashMap::new();
+    let configured: HashSet<Address> = cfg.factories.iter().map(|f| f.address).collect();
     for row in ledger.load_pools()? {
+        // A pool rejected only because its factory was not configured yet gets
+        // classified again now that it is (e.g. PancakeSwap v3 added later).
+        if !row.verified && configured.contains(&row.factory) {
+            continue;
+        }
         classified.insert(row.info.address);
         if row.verified {
             det.add_pool(row.info);

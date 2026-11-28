@@ -128,7 +128,7 @@ for d in det:
             fr = "0x" + lg["topics"][1][26:]; to = "0x" + lg["topics"][2][26:]
             amt = int(lg["data"], 16) if lg["data"] not in ("0x", "") else 0
             if to in SET and fr not in SET: net[lg["address"].lower()] += amt
-            if fr in SET and to not in SET and to != ZERO: net[lg["address"].lower()] -= amt
+            if fr in SET and to not in SET: net[lg["address"].lower()] -= amt  # a WETH burn (unwrap) is an outflow
         elif t0 and t0 not in TOPICS and t0 != TR and t0 not in FLASH:
             topic_unknown[t0] += 1
     usd, unpriced = 0.0, {}

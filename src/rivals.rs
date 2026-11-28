@@ -139,14 +139,16 @@ pub fn analyze(rc: &serde_json::Value, cand: &Candidate, base_fee: u128, oracle:
     }
     let inside = |a: &Address| set.contains(a);
 
-    // Net token flow into the bot's side. Burns from the bot (WETH unwraps) stay inside:
-    // the ETH lands with the bot or its EOA.
+    // Net token flow into the bot's side. A WETH burn (unwrap) counts as an outflow and a
+    // mint (wrap) as an inflow: the native ETH usually goes to or comes from a v4 PoolManager
+    // settle/take that emits no Transfer. Treating a burn as "kept" overstated profit badly
+    // (a 0.083 WETH -> 136 USDC single swap read as $136 profit). This errs low instead.
     let mut net: HashMap<Address, (U256, U256)> = HashMap::new(); // (in, out)
     for (token, f, t, amt) in &transfers {
         let e = net.entry(*token).or_default();
         if inside(t) && !inside(f) {
             e.0 += *amt;
-        } else if inside(f) && !inside(t) && *t != Address::ZERO {
+        } else if inside(f) && !inside(t) {
             e.1 += *amt;
         }
     }
@@ -260,6 +262,19 @@ mod tests {
             transfer(USDC, EOA, POOL1, 100_000_000),
             swap(POOL1),
             transfer(WETH, POOL2, EOA, 1_000),
+            swap(POOL2),
+        ]);
+        assert!(analyze(&rc, &cand(), 0, &oracle(), WETH.parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn unwrap_to_pay_native_is_an_outflow() {
+        // Bot unwraps WETH (burn to 0x0) to pay a v4 PoolManager in native ETH and gets USDC:
+        // a one-way trade, not a profit.
+        let rc = receipt(vec![
+            transfer(WETH, BOT, "0x0000000000000000000000000000000000000000", 83_000),
+            swap(POOL1),
+            transfer(USDC, POOL1, BOT, 136_000_000),
             swap(POOL2),
         ]);
         assert!(analyze(&rc, &cand(), 0, &oracle(), WETH.parse().unwrap()).is_none());
