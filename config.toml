@@ -25,6 +25,12 @@ backfill_hours = 6
 # 補抓時，開頭這幾分鐘只建立池子狀態、不記機會
 warmup_minutes = 10
 
+[rivals]
+# 讀對手交易收據，記它們實際賺多少（每小時最多讀幾張收據；每張是一次額外 RPC 呼叫）。
+# 只在 Arbitrum 打開；Base / Optimism 的免費 RPC 已經被限速。
+enabled = true
+max_lookups_per_hour = 600
+
 [detect]
 # 單次套利毛利（已扣兩邊 swap fee）至少多少美元才算「機會」
 min_gross_usd = 0.15
@@ -76,6 +82,11 @@ auto_accept_unknown_factories = true
 name = "uniswap_v3"
 kind = "univ3"
 address = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+
+[[factories]]
+name = "pancake_v3"
+kind = "univ3"
+address = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
 
 [[factories]]
 name = "sushi_v3"

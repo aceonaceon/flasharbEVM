@@ -251,6 +251,34 @@ pub fn render(c: &Connection, cfg: &Config) -> Result<String> {
          FROM closer_txs t JOIN opportunities o ON o.id=t.opp_id",
         &["樣本數", "平均 priority fee $", "平均總手續費 $", "平均 α"],
     )?;
+    writeln!(o, "## 對手實際賺多少（讀收據，最近 24 小時，前 10 個合約）\n")?;
+    writeln!(o, "不靠我們的價格模型：直接讀對手交易的收據，算它的合約和收款地址多拿到多少代幣。「估計每天」已按抽樣率放大（讀收據失敗的那幾筆也算在抽樣數裡，所以會略為低估）。tip 佔比越高，代表利潤越是被競價燒掉。\n")?;
+    table(
+        c,
+        &mut o,
+        "SELECT a.bot, COUNT(*), SUM(a.profit_usd), SUM(a.tip_usd), SUM(a.profit_usd-a.fee_usd),
+           ROUND(100.0*SUM(a.tip_usd)/MAX(SUM(a.profit_usd),1e-9),0),
+           SUM((a.profit_usd-a.fee_usd)/COALESCE(s.rate,1.0)) * 86400.0
+             / MAX((SELECT MAX(ts)-MIN(ts) FROM rival_arbs WHERE ts > (SELECT MAX(ts) FROM rival_arbs)-86400), 3600)
+         FROM rival_arbs a LEFT JOIN rival_sampling s ON s.hour = a.ts/3600
+         WHERE a.ts > (SELECT MAX(ts) FROM rival_arbs) - 86400
+         GROUP BY a.bot ORDER BY SUM(a.profit_usd-a.fee_usd) DESC LIMIT 10",
+        &["合約", "抽到的套利", "毛利 $", "tip $", "淨利 $", "tip 佔毛利 %", "估計每天淨利 $"],
+    )?;
+    writeln!(o, "## 行情越亂，剩下的越多嗎？（台灣時間每小時，依 ETH 波動排序前 12）\n")?;
+    writeln!(o, "直接檢驗「市場出狀況時才有剩單」：如果假設成立，波動大的小時應該淨利高、tip 佔比低（對手吃不完、不用搶）。\n")?;
+    table(
+        c,
+        &mut o,
+        "WITH p AS (SELECT ts/3600 AS h, 100.0*(MAX(eth_usd)-MIN(eth_usd))/AVG(eth_usd) AS vol FROM price_ticks GROUP BY h),
+              r AS (SELECT a.ts/3600 AS h, COUNT(*) AS n, SUM(a.profit_usd/COALESCE(s.rate,1.0)) AS gross,
+                      SUM((a.profit_usd-a.fee_usd)/COALESCE(s.rate,1.0)) AS net, SUM(a.tip_usd) AS tip, SUM(a.profit_usd) AS g
+                    FROM rival_arbs a LEFT JOIN rival_sampling s ON s.hour = a.ts/3600 GROUP BY h)
+         SELECT strftime('%m-%d %H:00', p.h*3600, 'unixepoch', '+8 hours'), p.vol, r.n, r.gross, r.net,
+           ROUND(100.0*r.tip/MAX(r.g,1e-9),0)
+         FROM p JOIN r ON r.h = p.h ORDER BY p.vol DESC LIMIT 12",
+        &["時段", "ETH 高低差 %", "抽到的套利", "估計毛利 $", "估計淨利 $", "tip 佔毛利 %"],
+    )?;
     writeln!(o, "## 擁擠度：別人失敗了多少次（抽樣）\n")?;
     writeln!(o, "抽樣「對手套利成交的那個區塊」，數裡面有多少合約呼叫失敗。失敗越多，代表越多機器人在同一個機會上亂槍打鳥。\n")?;
     table(
@@ -351,5 +379,39 @@ mod tests {
         let md = render(&l.conn, &cfg).unwrap();
         assert!(md.contains("未通過"));
         assert!(md.contains("uniswap_v3"));
+    }
+
+    #[test]
+    fn rival_sections_scale_by_sampling_rate() {
+        let cfg = cfg();
+        let l = Ledger::in_memory().unwrap();
+        let bot: Address = "0x00000000000000000000000000000000000000b0".parse().unwrap();
+        for i in 0..4u64 {
+            let a = crate::rivals::RivalArb {
+                tx: B256::repeat_byte(i as u8 + 1),
+                block: i,
+                tx_index: 1,
+                from: Address::ZERO,
+                to: bot,
+                payout: None,
+                swaps: 2,
+                venues: "v3,v2".into(),
+                gas_used: 100_000,
+                effective_gas_price: 1,
+                profit_usd: 1.0,
+                fee_usd: 0.5,
+                tip_usd: 0.4,
+                unpriced: 0,
+            };
+            l.insert_rival_arb(&a, 7200 + i as i64 * 900).unwrap();
+        }
+        l.bump_rival_sampling(2, 40, 4, 4, 0.5).unwrap();
+        l.insert_price_tick(7200, 1000.0).unwrap();
+        l.insert_price_tick(7260, 1030.0).unwrap();
+        let md = render(&l.conn, &cfg).unwrap();
+        assert!(md.contains(&bot.to_string()), "{md}");
+        // 4 arbs x $0.5 net at rate 0.5 = $4 over 2700 s -> 4 * 86400 / 3600 (span floor) = $96/day
+        assert!(md.contains("| 96.00 |"), "{md}");
+        assert!(md.contains("| 2.96 |"), "volatility (30/1015) missing: {md}");
     }
 }

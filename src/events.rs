@@ -14,7 +14,23 @@ pub const SYNC_U256: B256 = b256!("cf2aa50876cdfbb541206f89af0ee78d44a2abf8d328e
 /// (two extra protocol-fee fields at the end; the fields we read sit at the same offsets).
 pub const SWAP_PANCAKE_V3: B256 = b256!("19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83");
 
+/// Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24): Uniswap v4 PoolManager.
+/// The detector does not model v4 pools yet; these logs only feed the rival-arb sampler
+/// (a v4 hop is part of many profitable cycles).
+pub const SWAP_V4: B256 = b256!("40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f");
+
+/// Topics the detector reads.
 pub const TOPICS: [B256; 4] = [SWAP_V3, SWAP_PANCAKE_V3, SYNC_V2, SYNC_U256];
+
+/// The getLogs topic filter. The v4 topic is only fetched when the rival sampler is on,
+/// because v4 is heavy on some chains and the detector ignores it.
+pub fn log_topics(with_v4: bool) -> Vec<B256> {
+    let mut t = TOPICS.to_vec();
+    if with_v4 {
+        t.push(SWAP_V4);
+    }
+    t
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Update {
@@ -94,6 +110,7 @@ mod tests {
         );
         assert_eq!(keccak256("Sync(uint112,uint112)"), SYNC_V2);
         assert_eq!(keccak256("Sync(uint256,uint256)"), SYNC_U256);
+        assert_eq!(keccak256("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"), SWAP_V4);
     }
 
     fn mk_log(topics: Vec<B256>, data: Vec<u8>) -> Log {
