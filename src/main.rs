@@ -185,6 +185,11 @@ async fn run(cfg: Config) -> Result<()> {
         ledger.reset()?;
         ledger.set_meta("classifier_version", &want)?;
     }
+    if ledger.meta("rivals_version")?.as_deref() != Some(rivals::RIVALS_VERSION) {
+        // Rival rows are only a sample of the last hours; drop ones judged by an older rule.
+        ledger.clear_rivals()?;
+        ledger.set_meta("rivals_version", rivals::RIVALS_VERSION)?;
+    }
     let mut classified = HashSet::new();
     let mut rejected_factory = HashMap::new();
     let configured: HashSet<Address> = cfg.factories.iter().map(|f| f.address).collect();
@@ -467,6 +472,11 @@ impl Runner {
         let base_fee = self.base_fee(c.block).await?;
         match rivals::analyze(&rc, c, base_fee, &self.det.oracle, self.cfg.tokens.weth) {
             Some(a) => {
+                // A tx that sent native ETH paid for its gain in a way Transfer logs don't show
+                // (typically a user swap through a router, settled in a v4 PoolManager).
+                if !self.rpc.tx_value(c.tx).await?.unwrap_or_default().is_zero() {
+                    return Ok(false);
+                }
                 self.ledger.insert_rival_arb(&a, ts)?;
                 Ok(true)
             }

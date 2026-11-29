@@ -191,6 +191,12 @@ impl Ledger {
         Ok(())
     }
 
+    /// Drop recorded rival arbs and their sampling counts (prices are kept).
+    pub fn clear_rivals(&self) -> Result<()> {
+        self.conn.execute_batch("DELETE FROM rival_arbs; DELETE FROM rival_sampling;")?;
+        Ok(())
+    }
+
     pub fn last_block(&self) -> Result<Option<u64>> {
         let v: Option<String> = self
             .conn
