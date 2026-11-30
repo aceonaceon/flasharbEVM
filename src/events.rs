@@ -7,6 +7,9 @@ use alloy::rpc::types::Log;
 pub const SWAP_V3: B256 = b256!("c42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67");
 /// Sync(uint112,uint112): Uniswap v2 forks.
 pub const SYNC_V2: B256 = b256!("1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e062b03a9fffbbad1");
+/// Swap(address,uint256,uint256,uint256,uint256,address): Uniswap v2 forks. Only read to
+/// measure the real fee of v2 pools whose fee was guessed (it follows the pool's Sync).
+pub const SWAP_V2: B256 = b256!("d78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822");
 /// Sync(uint256,uint256): Velodrome-style v2 pools (Aero v2).
 pub const SYNC_U256: B256 = b256!("cf2aa50876cdfbb541206f89af0ee78d44a2abf8d328e37fa4917f982149848a");
 
@@ -20,7 +23,7 @@ pub const SWAP_PANCAKE_V3: B256 = b256!("19b47279256b2a23a1665c810c8d55a1758940e
 pub const SWAP_V4: B256 = b256!("40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f");
 
 /// Topics the detector reads.
-pub const TOPICS: [B256; 4] = [SWAP_V3, SWAP_PANCAKE_V3, SYNC_V2, SYNC_U256];
+pub const TOPICS: [B256; 5] = [SWAP_V3, SWAP_PANCAKE_V3, SYNC_V2, SYNC_U256, SWAP_V2];
 
 /// The getLogs topic filter. The v4 topic is only fetched when the rival sampler is on,
 /// because v4 is heavy on some chains and the detector ignores it.
@@ -39,6 +42,8 @@ pub enum Update {
     Cl { sqrt_price_x96: f64, liquidity: f64, sender: Address },
     /// New reserves of a v2 pool.
     V2 { r0: f64, r1: f64 },
+    /// Amounts of a v2 swap (emitted right after the Sync with the post-swap reserves).
+    V2Swap { in0: f64, in1: f64, out0: f64, out1: f64 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +88,16 @@ pub fn decode(log: &Log) -> Option<PoolEvent> {
             return None;
         }
         Update::V2 { r0: u256_to_f64(word(data, 0)?), r1: u256_to_f64(word(data, 1)?) }
+    } else if t0 == SWAP_V2 {
+        if data.len() < 4 * 32 {
+            return None;
+        }
+        Update::V2Swap {
+            in0: u256_to_f64(word(data, 0)?),
+            in1: u256_to_f64(word(data, 1)?),
+            out0: u256_to_f64(word(data, 2)?),
+            out1: u256_to_f64(word(data, 3)?),
+        }
     } else {
         return None;
     };
@@ -110,6 +125,7 @@ mod tests {
         );
         assert_eq!(keccak256("Sync(uint112,uint112)"), SYNC_V2);
         assert_eq!(keccak256("Sync(uint256,uint256)"), SYNC_U256);
+        assert_eq!(keccak256("Swap(address,uint256,uint256,uint256,uint256,address)"), SWAP_V2);
         assert_eq!(keccak256("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"), SWAP_V4);
     }
 

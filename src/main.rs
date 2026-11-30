@@ -201,6 +201,9 @@ async fn run(cfg: Config) -> Result<()> {
         }
         classified.insert(row.info.address);
         if row.verified {
+            if row.note.starts_with("fee from config") {
+                det.measure_fee(row.info.address);
+            }
             det.add_pool(row.info);
         } else {
             rejected_factory.insert(row.info.address, row.factory);
@@ -368,6 +371,9 @@ impl Runner {
                 self.ledger.upsert_pool(&row)?;
                 self.classified.insert(row.info.address);
                 if row.verified {
+                    if row.note.starts_with("fee from config") {
+                        self.det.measure_fee(row.info.address);
+                    }
                     self.det.add_pool(row.info);
                 } else {
                     self.rejected_factory.insert(row.info.address, row.factory);
@@ -389,6 +395,9 @@ impl Runner {
 
         let now = now_secs();
         let tx = self.ledger.conn.unchecked_transaction()?;
+        for (pool, fee) in std::mem::take(&mut self.det.fee_changes) {
+            self.ledger.set_pool_fee(pool, fee)?;
+        }
         for o in &finished {
             let id = self.ledger.insert_opportunity(o, now, span.ts_of(o.open_block) as i64)?;
             let wanted = self.enrich_done + self.enrich_queue.len() as u64;

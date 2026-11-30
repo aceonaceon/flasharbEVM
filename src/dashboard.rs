@@ -420,10 +420,13 @@ mod tests {
             let o = Opportunity {
                 pool_a: Address::repeat_byte(1),
                 pool_b: Address::repeat_byte(2),
+                pool_c: None,
                 venue_a: "uniswap_v3".into(),
                 venue_b: "aero_cl".into(),
+                venue_c: None,
                 token0: Address::repeat_byte(3),
                 token1: Address::repeat_byte(4),
+                token2: None,
                 major: false,
                 open_block: i,
                 open_tx: B256::ZERO,

@@ -152,6 +152,58 @@ pub fn best_arb(p: &Reserves, q: &Reserves) -> Option<Arb> {
     }
 }
 
+/// One constant-product leg of a cycle: reserves on the input and output side, fee factor,
+/// and the most input the leg is known to absorb (see `Reserves::cap_in0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Leg {
+    pub x_in: f64,
+    pub y_out: f64,
+    pub gamma: f64,
+    pub cap: f64,
+}
+
+impl Leg {
+    /// The leg through `r` that takes token0 in (`zero_in`) or token1 in.
+    pub fn of(r: &Reserves, zero_in: bool) -> Self {
+        if zero_in {
+            Self { x_in: r.r0, y_out: r.r1, gamma: r.gamma, cap: r.cap_in0 }
+        } else {
+            Self { x_in: r.r1, y_out: r.r0, gamma: r.gamma, cap: r.cap_in1 }
+        }
+    }
+}
+
+/// Optimal input and profit for any chain of constant-product legs that ends in the
+/// start token. Each leg maps d to y g d / (x + g d); composed, the chain is still
+/// out(d) = a d / (b + c d), so the closed form of `two_leg_optimum` applies:
+/// leg (x, y, g) turns (a, b, c) into (y g a, x b, x c + g a), starting from (1, 1, 0).
+/// The input is then capped so no leg is pushed past what it is known to absorb:
+/// the prefix map before leg i inverts to d = b o / (a - c o) at o = cap_i.
+pub fn cycle_optimum(legs: &[Leg]) -> Option<(f64, f64)> {
+    let (mut a, mut b, mut c) = (1.0f64, 1.0f64, 0.0f64);
+    let mut d_max = f64::INFINITY;
+    for l in legs {
+        if !(l.x_in > 0.0 && l.y_out > 0.0 && l.gamma > 0.0) {
+            return None;
+        }
+        if l.cap.is_finite() {
+            let lim = if a > c * l.cap { b * l.cap / (a - c * l.cap) } else { f64::INFINITY };
+            d_max = d_max.min(lim);
+        }
+        let (na, nb, nc) = (l.y_out * l.gamma * a, l.x_in * b, l.x_in * c + l.gamma * a);
+        // Keep the numbers in range; the map is unchanged by a common scale.
+        let s = na.max(nb).max(nc);
+        (a, b, c) = (na / s, nb / s, nc / s);
+    }
+    if !(a > b) || !(c > 0.0) {
+        return None;
+    }
+    let d_opt = ((a * b).sqrt() - b) / c;
+    let d = d_opt.min(d_max);
+    let profit = a * d / (b + c * d) - d;
+    (d > 0.0 && profit > 0.0 && profit.is_finite()).then_some((d, profit))
+}
+
 /// Relative price gap between two pools, in percent.
 pub fn gap_pct(p: &Reserves, q: &Reserves) -> f64 {
     let (a, b) = (p.price(), q.price());
@@ -161,6 +213,40 @@ pub fn gap_pct(p: &Reserves, q: &Reserves) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cycle_of_two_matches_closed_form() {
+        let p = Reserves::from_v2(1_000.0, 2_000_000.0, 3000).unwrap();
+        let q = Reserves::from_v2(1_000.0, 2_100_000.0, 3000).unwrap();
+        // token1 into P, token0 into Q: the same route as best_arb's "profit in token1".
+        let (d, pr) = cycle_optimum(&[Leg::of(&p, false), Leg::of(&q, true)]).unwrap();
+        let a = best_arb(&p, &q).unwrap();
+        assert!((pr - a.profit).abs() / a.profit < 1e-9, "{pr} vs {}", a.profit);
+        assert!((d - a.amount_in).abs() / a.amount_in < 1e-9);
+    }
+
+    #[test]
+    fn triangle_profit_is_found_and_capped() {
+        // A/B at 1:2, B/C at 1:3, C/A at 1:0.2 -> one unit of A comes back as 1.2 A before fees.
+        let ab = Reserves::from_v2(1e6, 2e6, 500).unwrap();
+        let bc = Reserves::from_v2(2e6, 6e6, 500).unwrap();
+        let ca = Reserves::from_v2(6e6, 1.2e6, 500).unwrap();
+        let legs = [Leg::of(&ab, true), Leg::of(&bc, true), Leg::of(&ca, true)];
+        let (d, pr) = cycle_optimum(&legs).unwrap();
+        // Check against a brute-force walk of the same chain.
+        let walk = |d: f64| legs.iter().fold(d, |x, l| l.y_out * l.gamma * x / (l.x_in + l.gamma * x)) - d;
+        assert!((walk(d) - pr).abs() < 1e-6 * pr);
+        assert!(walk(d * 0.9) < pr && walk(d * 1.1) < pr);
+        // The reverse direction loses money.
+        assert!(cycle_optimum(&[Leg::of(&ca, false), Leg::of(&bc, false), Leg::of(&ab, false)]).is_none());
+        // A cap on the middle leg's input limits the trade.
+        let mut capped = legs;
+        capped[1].cap = 1_000.0;
+        let (d2, pr2) = cycle_optimum(&capped).unwrap();
+        assert!(d2 < d && pr2 < pr);
+        let first_out = legs[0].y_out * legs[0].gamma * d2 / (legs[0].x_in + legs[0].gamma * d2);
+        assert!((first_out - 1_000.0).abs() < 1e-6);
+    }
 
     fn brute(p: &Reserves, q: &Reserves, profit_token: u8) -> f64 {
         // Scan the input amount on a log grid and take the best simulated profit.

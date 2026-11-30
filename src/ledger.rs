@@ -131,6 +131,17 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has_ts {
         conn.execute_batch("ALTER TABLE pools ADD COLUMN tick_spacing INTEGER NOT NULL DEFAULT 0;")?;
     }
+    let has_hops: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('opportunities') WHERE name='hops'")?
+        .exists([])?;
+    if !has_hops {
+        conn.execute_batch(
+            "ALTER TABLE opportunities ADD COLUMN hops INTEGER NOT NULL DEFAULT 2;
+             ALTER TABLE opportunities ADD COLUMN pool_c TEXT;
+             ALTER TABLE opportunities ADD COLUMN venue_c TEXT;
+             ALTER TABLE opportunities ADD COLUMN token2 TEXT;",
+        )?;
+    }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS opp_open_ts ON opportunities(open_ts);")?;
     Ok(())
 }
@@ -233,6 +244,15 @@ impl Ledger {
         Ok(())
     }
 
+    /// Replace a pool's guessed fee with one measured from its swaps.
+    pub fn set_pool_fee(&self, pool: Address, fee_ppm: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pools SET fee_ppm=?2, note='fee measured from swaps' WHERE address=?1",
+            params![s(pool), fee_ppm],
+        )?;
+        Ok(())
+    }
+
     pub fn load_pools(&self) -> Result<Vec<PoolRow>> {
         let mut st = self.conn.prepare(
             "SELECT address,factory,venue,token0,token1,fee_ppm,is_cl,verified,note,tick_spacing FROM pools",
@@ -293,8 +313,8 @@ impl Ledger {
         self.conn.execute(
             "INSERT INTO opportunities(pool_a,pool_b,venue_a,venue_b,token0,token1,major,open_block,open_tx,
                gross_usd,peak_usd,gap_pct,suspect,min_depth_usd,close_block,close_tx,close_kind,closer_sender,
-               delay_blocks,same_block,recorded_at,open_ts)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+               delay_blocks,same_block,recorded_at,open_ts,hops,pool_c,venue_c,token2)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
             params![
                 s(o.pool_a),
                 s(o.pool_b),
@@ -317,7 +337,11 @@ impl Ledger {
                 o.delay_blocks() as i64,
                 o.same_block() as i64,
                 now,
-                open_ts
+                open_ts,
+                o.hops() as i64,
+                o.pool_c.map(s),
+                o.venue_c.clone(),
+                o.token2.map(s)
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -437,10 +461,13 @@ mod tests {
         let o = Opportunity {
             pool_a: info.address,
             pool_b: Address::repeat_byte(8),
+            pool_c: None,
             venue_a: "a".into(),
             venue_b: "b".into(),
+            venue_c: None,
             token0: info.token0,
             token1: info.token1,
+            token2: None,
             major: false,
             open_block: 10,
             open_tx: B256::ZERO,
