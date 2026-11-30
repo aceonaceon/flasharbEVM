@@ -201,6 +201,9 @@ async fn run(cfg: Config) -> Result<()> {
         }
         classified.insert(row.info.address);
         if row.verified {
+            if row.note.starts_with("fee from config") {
+                det.measure_fee(row.info.address);
+            }
             det.add_pool(row.info);
         } else {
             rejected_factory.insert(row.info.address, row.factory);
@@ -348,26 +351,53 @@ impl Runner {
 
     /// Fetch, classify, detect and record one block range. Returns the number of events.
     async fn process(&mut self, span: BlockSpan) -> Result<u64> {
-        let topics = events::log_topics(self.cfg.rivals.enabled);
+        let topics = events::log_topics(self.cfg.rivals.enabled || self.cfg.v4.enabled());
         let logs = self.rpc.pool_logs(span.from, span.to, &topics).await?;
         if self.cfg.rivals.enabled && self.det.recording {
             self.queue_rivals(&logs, &span)?;
         }
-        let mut evs: Vec<_> = logs.iter().filter_map(events::decode).collect();
+        // v4 swaps count only when v4 is on and the log really comes from the PoolManager.
+        let pm = self.cfg.v4.pool_manager.filter(|_| self.cfg.v4.enabled());
+        let mut evs: Vec<_> = logs
+            .iter()
+            .filter_map(events::decode)
+            .filter(|e| e.v4.is_none_or(|(_, emitter)| Some(emitter) == pm))
+            .collect();
         evs.sort_by_key(|e| (e.block, e.tx_index, e.log_index));
 
+        let mut v4_ids: Vec<B256> = Vec::new();
         let unknown: Vec<Address> = {
             let mut seen = HashSet::new();
             evs.iter()
-                .map(|e| e.pool)
-                .filter(|p| !self.classified.contains(p) && seen.insert(*p))
+                .filter(|e| !self.classified.contains(&e.pool) && seen.insert(e.pool))
+                .filter_map(|e| match e.v4 {
+                    Some((id, _)) => {
+                        v4_ids.push(id);
+                        None
+                    }
+                    None => Some(e.pool),
+                })
                 .collect()
         };
+        for chunk in v4_ids.chunks(RESOLVE_BATCH) {
+            for row in pools::resolve_v4(&self.rpc, &self.cfg, chunk).await? {
+                self.ledger.upsert_pool(&row)?;
+                self.classified.insert(row.info.address);
+                if row.verified {
+                    self.det.add_pool(row.info);
+                } else {
+                    self.rejected_factory.insert(row.info.address, row.factory);
+                }
+            }
+        }
         for chunk in unknown.chunks(RESOLVE_BATCH) {
             for row in pools::resolve(&self.rpc, &self.cfg, chunk).await? {
                 self.ledger.upsert_pool(&row)?;
                 self.classified.insert(row.info.address);
                 if row.verified {
+                    if row.note.starts_with("fee from config") {
+                        self.det.measure_fee(row.info.address);
+                    }
                     self.det.add_pool(row.info);
                 } else {
                     self.rejected_factory.insert(row.info.address, row.factory);
@@ -379,7 +409,9 @@ impl Runner {
         let mut finished = Vec::new();
         for ev in &evs {
             if let Some(f) = self.rejected_factory.get(&ev.pool) {
-                *unknown_counts.entry(*f).or_default() += 1;
+                if ev.v4.is_none() {
+                    *unknown_counts.entry(*f).or_default() += 1;
+                }
                 continue;
             }
             finished.extend(self.det.on_event(ev));
@@ -389,6 +421,9 @@ impl Runner {
 
         let now = now_secs();
         let tx = self.ledger.conn.unchecked_transaction()?;
+        for (pool, fee) in std::mem::take(&mut self.det.fee_changes) {
+            self.ledger.set_pool_fee(pool, fee)?;
+        }
         for o in &finished {
             let id = self.ledger.insert_opportunity(o, now, span.ts_of(o.open_block) as i64)?;
             let wanted = self.enrich_done + self.enrich_queue.len() as u64;

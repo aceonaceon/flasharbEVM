@@ -221,11 +221,27 @@ pub fn render(c: &Connection, cfg: &Config) -> Result<String> {
         ),
         &["類別", "次數", "毛利合計 $", "可爭取淨利 $"],
     )?;
+    writeln!(o, "## 兩池來回 vs 三角\n")?;
+    writeln!(o, "三角＝三個池子繞一圈（A/B、B/C、C/A，C 是主流幣）。同一個價差常同時出現在很多條三角路線上，每個被動到的池子只記最賺的那一條。\n")?;
+    table(
+        c,
+        &mut o,
+        &format!(
+            "SELECT CASE WHEN hops=3 THEN '三角' ELSE '兩池' END, COUNT(*), SUM(gross_usd),
+               SUM(CASE WHEN close_kind='arb' THEN 1 ELSE 0 END),
+               ROUND(100.0*SUM(CASE WHEN close_kind='arb' AND same_block=1 THEN 1 ELSE 0 END)
+                 /MAX(1,SUM(CASE WHEN close_kind='arb' THEN 1 ELSE 0 END)),0),
+               SUM(CASE WHEN close_kind='arb' AND same_block=0 AND gross_usd>{gas} THEN gross_usd-{gas} ELSE 0 END)
+             FROM opportunities WHERE suspect=0 AND close_kind!='stale' GROUP BY hops ORDER BY hops"
+        ),
+        &["類型", "次數", "毛利合計 $", "被套利者吃掉", "同區塊 %", "可爭取淨利 $"],
+    )?;
     writeln!(o, "## 最常出現的 DEX 組合（前 10）\n")?;
     table(
         c,
         &mut o,
-        "SELECT CASE WHEN venue_a<venue_b THEN venue_a||' × '||venue_b ELSE venue_b||' × '||venue_a END AS v,
+        "SELECT CASE WHEN venue_c IS NOT NULL THEN venue_a||' × '||venue_b||' × '||venue_c
+                WHEN venue_a<venue_b THEN venue_a||' × '||venue_b ELSE venue_b||' × '||venue_a END AS v,
            COUNT(*), SUM(gross_usd)
          FROM opportunities WHERE suspect=0 AND close_kind!='stale' GROUP BY v ORDER BY SUM(gross_usd) DESC LIMIT 10",
         &["組合", "次數", "毛利合計 $"],
@@ -325,10 +341,13 @@ mod tests {
         Opportunity {
             pool_a: Address::repeat_byte(1),
             pool_b: Address::repeat_byte(2),
+            pool_c: None,
             venue_a: "uniswap_v3".into(),
             venue_b: "aero_cl".into(),
+            venue_c: None,
             token0: Address::repeat_byte(3),
             token1: Address::repeat_byte(4),
+            token2: None,
             major: false,
             open_block: open,
             open_tx: B256::ZERO,
