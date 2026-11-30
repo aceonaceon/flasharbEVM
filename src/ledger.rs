@@ -2,6 +2,7 @@
 //! the blocks we have covered, and fee data for competitors' arbitrage txs.
 
 use crate::detector::{Opportunity, PoolInfo};
+use crate::pools::V4_INVERTED;
 use alloy::primitives::{Address, B256};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -283,6 +284,7 @@ impl Ledger {
                     fee_ppm: fee,
                     is_cl: cl != 0,
                     tick_spacing: ts,
+                    inverted: note.contains(V4_INVERTED),
                 },
                 factory: f.parse()?,
                 verified: ver != 0,
@@ -449,7 +451,7 @@ mod tests {
             token0: Address::repeat_byte(1),
             token1: Address::repeat_byte(2),
             fee_ppm: 500,
-            is_cl: true, tick_spacing: 0
+            is_cl: true, tick_spacing: 0, inverted: false
         };
         l.upsert_pool(&PoolRow { info: info.clone(), factory: Address::repeat_byte(7), verified: true, note: String::new() })
             .unwrap();

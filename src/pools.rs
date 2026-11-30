@@ -12,7 +12,8 @@ use crate::config::{Config, FactoryKind};
 use crate::detector::PoolInfo;
 use crate::ledger::PoolRow;
 use crate::rpc::Rpc;
-use alloy::primitives::{aliases::I24, aliases::U24, Address, Bytes};
+use alloy::primitives::{aliases::I24, aliases::U24, keccak256, Address, Bytes, B256};
+use alloy::sol_types::SolValue;
 use alloy::sol;
 use alloy::sol_types::SolCall;
 use anyhow::Result;
@@ -38,6 +39,16 @@ sol! {
     function getPair(address a, address b) external view returns (address);              // univ2
     function isPool(address pool) external view returns (bool);                          // aero v2
 }
+
+/// Uniswap v4 PositionManager: the PoolKey behind the first 25 bytes of a pool id.
+mod v4 {
+    alloy::sol! {
+        function poolKeys(bytes25 id) external view returns (address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks);
+    }
+}
+
+/// Note on a v4 pool in native ETH whose token order flips once ETH is filed as WETH.
+pub const V4_INVERTED: &str = "token order inverted";
 
 /// Aero CL's getPool takes an int24 tick spacing; same name, different selector.
 mod aero {
@@ -266,7 +277,7 @@ pub async fn resolve(rpc: &Rpc, cfg: &Config, pools: &[Address]) -> Result<Vec<P
             FactoryKind::AeroV2 => bool_word(&res) == Some(true),
             _ => dec_addr(&res) == Some(s.pool),
         };
-        let info = PoolInfo { address: s.pool, venue, token0: s.t0, token1: s.t1, fee_ppm: fee, is_cl: kind.is_cl(), tick_spacing: if kind.is_cl() { ts } else { 0 } };
+        let info = PoolInfo { address: s.pool, venue, token0: s.t0, token1: s.t1, fee_ppm: fee, is_cl: kind.is_cl(), tick_spacing: if kind.is_cl() { ts } else { 0 }, inverted: false };
         rows.push(PoolRow {
             info,
             factory: s.factory,
@@ -277,6 +288,68 @@ pub async fn resolve(rpc: &Rpc, cfg: &Config, pools: &[Address]) -> Result<Vec<P
     Ok(rows)
 }
 
+/// A v4 pool from its PoolKey, if the key really hashes to `id` and the pool is one we can
+/// model: no hooks (a hook can change any swap) and a static fee. Native ETH (address 0)
+/// is filed as `weth` so the pool pairs with WETH pools and gets a price.
+pub fn classify_v4(id: B256, key: &[u8], manager: Address, weth: Address) -> PoolRow {
+    let pool = crate::events::v4_pool_address(id);
+    let Ok(k) = v4::poolKeysCall::abi_decode_returns(key) else {
+        return unverified(pool, manager, "v4: poolKeys unreadable");
+    };
+    let encoded = (k.currency0, k.currency1, k.fee, k.tickSpacing, k.hooks).abi_encode();
+    if keccak256(&encoded) != id {
+        return unverified(pool, manager, "v4: no PoolKey for this id (no position via PositionManager)");
+    }
+    if k.hooks != Address::ZERO {
+        return unverified(pool, manager, "v4: hooked pool, not modelled");
+    }
+    let fee: u32 = k.fee.to();
+    if fee >= 0x800000 {
+        return unverified(pool, manager, "v4: dynamic fee, not modelled");
+    }
+    let native = |a: Address| if a == Address::ZERO { weth } else { a };
+    let (c0, c1) = (native(k.currency0), native(k.currency1));
+    if c0 == c1 {
+        return unverified(pool, manager, "v4: ETH/WETH pool");
+    }
+    let inverted = c0 > c1;
+    let (t0, t1) = if inverted { (c1, c0) } else { (c0, c1) };
+    let ts: i32 = k.tickSpacing.as_i32();
+    PoolRow {
+        info: PoolInfo {
+            address: pool,
+            venue: "uniswap_v4".into(),
+            token0: t0,
+            token1: t1,
+            fee_ppm: fee,
+            is_cl: true,
+            tick_spacing: ts,
+            inverted,
+        },
+        factory: manager,
+        verified: true,
+        note: if inverted { format!("v4 {id:#x}; {V4_INVERTED}") } else { format!("v4 {id:#x}") },
+    }
+}
+
+/// Look up v4 pools by id. Returns one row per id (verified or not).
+pub async fn resolve_v4(rpc: &Rpc, cfg: &Config, ids: &[B256]) -> Result<Vec<PoolRow>> {
+    let (Some(pm), Some(posm)) = (cfg.v4.pool_manager, cfg.v4.position_manager) else { return Ok(Vec::new()) };
+    let calls = ids
+        .iter()
+        .map(|id| (posm, enc(v4::poolKeysCall { id: alloy::primitives::FixedBytes::<25>::from_slice(&id[..25]) })))
+        .collect();
+    let res = rpc.multicall(calls).await?;
+    Ok(ids
+        .iter()
+        .zip(res)
+        .map(|(id, r)| match r {
+            Some(b) => classify_v4(*id, &b, pm, cfg.tokens.weth),
+            None => unverified(crate::events::v4_pool_address(*id), pm, "v4: poolKeys call failed"),
+        })
+        .collect())
+}
+
 fn unverified(pool: Address, factory: Address, note: &str) -> PoolRow {
     PoolRow {
         info: PoolInfo {
@@ -285,7 +358,7 @@ fn unverified(pool: Address, factory: Address, note: &str) -> PoolRow {
             token0: Address::ZERO,
             token1: Address::ZERO,
             fee_ppm: 0,
-            is_cl: false, tick_spacing: 0
+            is_cl: false, tick_spacing: 0, inverted: false
         },
         factory,
         verified: false,
@@ -296,6 +369,41 @@ fn unverified(pool: Address, factory: Address, note: &str) -> PoolRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn v4_key(c0: Address, c1: Address, fee: u32, ts: i32, hooks: Address) -> (B256, Bytes) {
+        let k = (c0, c1, U24::from(fee), I24::try_from(ts).unwrap(), hooks);
+        let id = keccak256(k.abi_encode());
+        (id, Bytes::from(k.abi_encode()))
+    }
+
+    #[test]
+    fn v4_pools_are_checked_against_their_id() {
+        let weth: Address = "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1".parse().unwrap();
+        let usdc: Address = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831".parse().unwrap();
+        let low: Address = Address::repeat_byte(0x11); // sorts before WETH
+        let pm = Address::repeat_byte(0x99);
+
+        let (id, key) = v4_key(Address::ZERO, usdc, 500, 10, Address::ZERO);
+        let row = classify_v4(id, &key, pm, weth);
+        assert!(row.verified, "{}", row.note);
+        assert_eq!((row.info.token0, row.info.token1, row.info.fee_ppm, row.info.tick_spacing), (weth, usdc, 500, 10));
+        assert!(!row.info.inverted);
+        assert_eq!(row.info.address, crate::events::v4_pool_address(id));
+
+        // Native ETH paired with a token whose address sorts below WETH: order flips.
+        let (id, key) = v4_key(Address::ZERO, low, 3000, 60, Address::ZERO);
+        let row = classify_v4(id, &key, pm, weth);
+        assert!(row.verified && row.info.inverted);
+        assert_eq!((row.info.token0, row.info.token1), (low, weth));
+        assert!(row.note.contains(V4_INVERTED));
+
+        // Wrong id, hooks, dynamic fee: rejected.
+        assert!(!classify_v4(B256::repeat_byte(1), &key, pm, weth).verified);
+        let (id, key) = v4_key(weth, usdc, 500, 10, Address::repeat_byte(5));
+        assert!(!classify_v4(id, &key, pm, weth).verified);
+        let (id, key) = v4_key(weth, usdc, 0x800000, 10, Address::ZERO);
+        assert!(!classify_v4(id, &key, pm, weth).verified);
+    }
 
     fn words(v: &[u64]) -> Option<Bytes> {
         let mut b = Vec::new();

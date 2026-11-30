@@ -19,6 +19,23 @@ pub struct Config {
     pub chain: ChainCfg,
     #[serde(default)]
     pub rivals: RivalsCfg,
+    #[serde(default)]
+    pub v4: V4Cfg,
+}
+
+/// Uniswap v4. Pools live inside one PoolManager and are named by a 32-byte id; their
+/// tokens and fee come from the PositionManager's `poolKeys`, checked against the id.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct V4Cfg {
+    /// Off when unset.
+    pub pool_manager: Option<Address>,
+    pub position_manager: Option<Address>,
+}
+
+impl V4Cfg {
+    pub fn enabled(&self) -> bool {
+        self.pool_manager.is_some() && self.position_manager.is_some()
+    }
 }
 
 /// Sampling of other bots' realized arbitrage (see `rivals.rs`). Each lookup is one

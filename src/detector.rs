@@ -39,6 +39,9 @@ pub struct PoolInfo {
     pub is_cl: bool,
     /// CL pools only; 0 when unknown (treated as one tick, the conservative case).
     pub tick_spacing: i32,
+    /// The pool's own token order is the reverse of (token0, token1). Only for v4 pools in
+    /// native ETH: ETH (address 0) is filed as WETH, which can sort after the other token.
+    pub inverted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,11 +243,13 @@ impl Detector {
                 senders: HashMap::new(),
             });
         }
+        let inverted = self.pools.get(&ev.pool).is_some_and(|i| i.inverted);
         let reserves = match ev.update {
             Update::Cl { sqrt_price_x96, liquidity, .. } => Reserves::from_cl(sqrt_price_x96, liquidity, fee, ts),
             Update::V2 { r0, r1 } => Reserves::from_v2(r0, r1, fee),
             Update::V2Swap { .. } => unreachable!("handled above"),
-        };
+        }
+        .map(|r| if inverted { r.flipped() } else { r });
         match reserves {
             Some(r) => {
                 self.state.insert(ev.pool, r);
@@ -599,7 +604,7 @@ mod tests {
                 token0: addr(TOK),
                 token1: addr(USDC),
                 fee_ppm: 3000,
-                is_cl: false, tick_spacing: 0
+                is_cl: false, tick_spacing: 0, inverted: false
             });
         }
         d
@@ -613,6 +618,7 @@ mod tests {
             tx_hash: B256::repeat_byte((block * 10 + txi) as u8),
             pool: addr(pool),
             update: Update::V2 { r0, r1 },
+            v4: None,
         }
     }
 
@@ -707,6 +713,7 @@ mod tests {
                 fee_ppm: 500,
                 is_cl: false,
                 tick_spacing: 0,
+                inverted: false,
             });
         }
         // $2000 WETH, $1 TOK everywhere.

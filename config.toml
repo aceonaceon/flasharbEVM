@@ -31,6 +31,13 @@ warmup_minutes = 10
 enabled = true
 max_lookups_per_hour = 600
 
+[v4]
+# Uniswap v4：所有池子都在同一個 PoolManager 裡，用 32 bytes 的 id 命名。
+# 幣對和手續費從 PositionManager.poolKeys 查，查回來會用 id 重新算 hash 驗證，地址錯了也只會查不到、不會記錯。
+# 有 hook 或動態手續費的池子不收（報價算不準）。
+pool_manager = "0x360e68faccca8ca495c1b759fd9eee466db9fb32"
+position_manager = "0xd88f38f930b7952f2db2432cb002e7abbf3dd869"
+
 [detect]
 # 單次套利毛利（已扣兩邊 swap fee）至少多少美元才算「機會」
 min_gross_usd = 0.15

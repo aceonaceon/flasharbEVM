@@ -50,6 +50,11 @@ impl Reserves {
         Some(Self { r0, r1, gamma: gamma(fee_ppm), cap_in0: f64::INFINITY, cap_in1: f64::INFINITY })
     }
 
+    /// The same pool seen with token0 and token1 swapped.
+    pub fn flipped(self) -> Self {
+        Self { r0: self.r1, r1: self.r0, gamma: self.gamma, cap_in0: self.cap_in1, cap_in1: self.cap_in0 }
+    }
+
     /// Price of token0 in token1 raw units.
     pub fn price(&self) -> f64 {
         self.r1 / self.r0
@@ -213,6 +218,14 @@ pub fn gap_pct(p: &Reserves, q: &Reserves) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flipped_pool_quotes_the_same_trades() {
+        let r = Reserves::from_cl(2f64.powi(96) * 1.3, 1e18, 500, 10).unwrap();
+        let f = r.flipped();
+        assert_eq!((f.r0, f.r1, f.cap_in0, f.cap_in1), (r.r1, r.r0, r.cap_in1, r.cap_in0));
+        assert_eq!(Leg::of(&r, true), Leg::of(&f, false));
+    }
 
     #[test]
     fn cycle_of_two_matches_closed_form() {
