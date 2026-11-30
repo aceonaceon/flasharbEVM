@@ -101,6 +101,10 @@ fn topic_addr(t: &str) -> Option<Address> {
 /// Read one raw JSON receipt. Returns None when the tx failed, was not a contract
 /// call, or was not a cycle that left the bot with more of something and less of nothing
 /// (an ordinary multi-hop user swap spends one token to get another).
+/// Bump when `analyze` changes what counts as an arb; rows recorded under an older rule are
+/// dropped at startup so the report never mixes the two.
+pub const RIVALS_VERSION: &str = "2";
+
 pub fn analyze(rc: &serde_json::Value, cand: &Candidate, base_fee: u128, oracle: &Oracle, weth: Address) -> Option<RivalArb> {
     if hex_u128(rc.get("status")) != Some(1) {
         return None;
@@ -110,6 +114,7 @@ pub fn analyze(rc: &serde_json::Value, cand: &Candidate, base_fee: u128, oracle:
     let logs = rc.get("logs")?.as_array()?;
 
     let mut emitters = HashSet::new();
+    let mut managers = HashSet::new(); // v4 PoolManagers: they emit Swap and pay out via take()
     let mut transfers = Vec::new();
     for l in logs {
         let topics: Vec<&str> = l.get("topics")?.as_array()?.iter().filter_map(|t| t.as_str()).collect();
@@ -117,6 +122,9 @@ pub fn analyze(rc: &serde_json::Value, cand: &Candidate, base_fee: u128, oracle:
         let emitter = addr(l.get("address"))?;
         if venue(t0).is_some() || t0 == SWAP_BALANCER {
             emitters.insert(emitter);
+        }
+        if t0 == SWAP_V4 {
+            managers.insert(emitter);
         }
         if t0 == TRANSFER && topics.len() == 3 {
             let data = l.get("data")?.as_str()?.trim_start_matches("0x");
@@ -143,11 +151,20 @@ pub fn analyze(rc: &serde_json::Value, cand: &Candidate, base_fee: u128, oracle:
     // mint (wrap) as an inflow: the native ETH usually goes to or comes from a v4 PoolManager
     // settle/take that emits no Transfer. Treating a burn as "kept" overstated profit badly
     // (a 0.083 WETH -> 136 USDC single swap read as $136 profit). This errs low instead.
-    let mut net: HashMap<Address, (U256, U256)> = HashMap::new(); // (in, out)
+    //
+    // An arb is a closed loop: every token it ends up with more of, it also paid out in the
+    // same tx, and it got back less than double what it paid. Without that, gains whose cost
+    // is invisible in Transfer logs pass as profit: native ETH sent as msg.value to a router
+    // or aggregator, or an LP withdrawing a position (live data 2026-11-29: the Uniswap v3
+    // position manager, the LI.FI router and one $6.2k "arb" were all of this kind). The one
+    // exception is a token paid out by a v4 PoolManager: flash accounting nets the deltas
+    // inside the manager, so an arb may only take() its profit and never transfer it in.
+    let mut net: HashMap<Address, (U256, U256, bool)> = HashMap::new(); // (in, out, in only via v4 take)
     for (token, f, t, amt) in &transfers {
-        let e = net.entry(*token).or_default();
+        let e = net.entry(*token).or_insert((U256::ZERO, U256::ZERO, true));
         if inside(t) && !inside(f) {
             e.0 += *amt;
+            e.2 &= managers.contains(f);
         } else if inside(f) && !inside(t) {
             e.1 += *amt;
         }
@@ -155,9 +172,12 @@ pub fn analyze(rc: &serde_json::Value, cand: &Candidate, base_fee: u128, oracle:
     let mut profit_usd = 0.0;
     let mut unpriced = 0;
     let mut gained = false;
-    for (token, (i, o)) in &net {
+    for (token, (i, o, v4_take)) in &net {
         if o > i {
             return None; // spent a token: a swap, not an arb
+        }
+        if i > o && !v4_take && (o.is_zero() || *i - *o > *o) {
+            return None; // a gain with no matching outlay: the cost was paid somewhere we can't see
         }
         if i > o {
             gained = true;
@@ -278,6 +298,41 @@ mod tests {
             swap(POOL2),
         ]);
         assert!(analyze(&rc, &cand(), 0, &oracle(), WETH.parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn gain_without_outlay_is_not_an_arb() {
+        // Router paid in native ETH (msg.value, no Transfer) delivers USDC to the user; an LP
+        // withdrawal looks the same. Both used to read as pure profit.
+        let rc = receipt(vec![
+            swap(POOL1),
+            transfer(WETH, POOL1, POOL2, 1_000),
+            swap(POOL2),
+            transfer(USDC, POOL2, EOA, 3_000_000_000),
+        ]);
+        assert!(analyze(&rc, &cand(), 0, &oracle(), WETH.parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn gain_larger_than_outlay_is_not_an_arb() {
+        // Pays 1 USDC, gets 50 back: something other than the swaps paid for it.
+        let rc = receipt(vec![
+            transfer(USDC, BOT, POOL1, 1_000_000),
+            swap(POOL1),
+            swap(POOL2),
+            transfer(USDC, POOL2, BOT, 50_000_000),
+        ]);
+        assert!(analyze(&rc, &cand(), 0, &oracle(), WETH.parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn v4_take_of_net_profit_is_an_arb() {
+        // Two v4 swaps settle inside the PoolManager; the bot only take()s 2 USDC of profit.
+        let pm = "0x0000000000000000000000000000000000000400";
+        let v4 = |id: u8| json!({"address": pm, "topics": [format!("{SWAP_V4:#x}"), format!("0x{:064x}", id), pad(BOT)], "data": "0x"});
+        let rc = receipt(vec![v4(1), v4(2), transfer(USDC, pm, BOT, 2_000_000)]);
+        let a = analyze(&rc, &cand(), 0, &oracle(), WETH.parse().unwrap()).unwrap();
+        assert!((a.profit_usd - 2.0).abs() < 1e-9, "{}", a.profit_usd);
     }
 
     #[test]

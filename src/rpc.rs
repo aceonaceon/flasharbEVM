@@ -3,7 +3,7 @@
 
 use crate::config::RpcCfg;
 
-use alloy::primitives::{address, Address, Bytes, B256};
+use alloy::primitives::{address, Address, Bytes, B256, U256};
 use alloy::providers::{DynProvider, Provider, ProviderBuilder};
 use alloy::rpc::types::{Block, Filter, Log, TransactionReceipt, TransactionRequest};
 use alloy::sol;
@@ -274,6 +274,16 @@ impl Rpc {
             Ok(self.provider.raw_request("eth_getTransactionReceipt".into(), (format!("{hash:#x}"),)).await?)
         })
         .await
+    }
+
+    /// Native value a tx sent (`msg.value`), read as plain JSON for the same reason as below.
+    pub async fn tx_value(&self, hash: B256) -> Result<Option<U256>> {
+        let raw: Option<serde_json::Value> = self
+            .retry("getTransaction", || async {
+                Ok(self.provider.raw_request("eth_getTransactionByHash".into(), (format!("{hash:#x}"),)).await?)
+            })
+            .await?;
+        Ok(raw.and_then(|t| t.get("value")?.as_str().and_then(|v| U256::from_str_radix(v.trim_start_matches("0x"), 16).ok())))
     }
 
     /// Every receipt in one block, as (succeeded, emitted_logs, gas_used). Read as plain
