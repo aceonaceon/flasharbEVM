@@ -54,6 +54,11 @@ fn is_permanent(msg: &str) -> bool {
     ["archive", "personal token", "deserialization error", "unknown variant", "not whitelisted", "not allowed", "-32601"].iter().any(|k| m.contains(k))
 }
 
+fn is_out_of_gas(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("out of gas") || m.contains("gas required exceeds")
+}
+
 /// Errors that mean "ask for fewer blocks", as phrased by common RPC providers.
 fn is_range_error(msg: &str) -> bool {
     if is_rate_limited(msg) {
@@ -131,7 +136,7 @@ impl Rpc {
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    if is_range_error(&msg) || is_permanent(&msg) {
+                    if is_range_error(&msg) || is_permanent(&msg) || (what == "eth_call" && is_out_of_gas(&msg)) {
                         RPC_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return Err(e);
                     }
@@ -241,22 +246,41 @@ impl Rpc {
         .await
     }
 
-    /// Batch many view calls through Multicall3. Each result is None if that call reverted.
+    /// Batch view calls through Multicall3, in input order. Each result is None if that
+    /// call reverted. A chunk that blows the node's gas cap is split until the offending
+    /// call is alone, and that call alone yields None.
     pub async fn multicall(&self, calls: Vec<(Address, Bytes)>) -> Result<Vec<Option<Bytes>>> {
         let mut out = Vec::with_capacity(calls.len());
         for chunk in calls.chunks(MULTICALL_CHUNK) {
-            let req = aggregate3Call {
-                calls: chunk
-                    .iter()
-                    .map(|(t, d)| Call3 { target: *t, allowFailure: true, callData: d.clone() })
-                    .collect(),
-            };
-            let raw = self.call(MULTICALL3, req.abi_encode().into()).await?;
-            let results = aggregate3Call::abi_decode_returns(&raw)?;
-            if results.len() != chunk.len() {
-                return Err(anyhow!("multicall returned {} results for {} calls", results.len(), chunk.len()));
+            let mut ranges = vec![(0, chunk.len())];
+            while let Some((start, end)) = ranges.pop() {
+                let req = aggregate3Call {
+                    calls: chunk[start..end]
+                        .iter()
+                        .map(|(t, d)| Call3 { target: *t, allowFailure: true, callData: d.clone() })
+                        .collect(),
+                };
+                let raw = match self.call(MULTICALL3, req.abi_encode().into()).await {
+                    Ok(raw) => raw,
+                    Err(e) if is_out_of_gas(&e.to_string()) => {
+                        if end - start == 1 {
+                            out.push(None);
+                        } else {
+                            let mid = start + (end - start) / 2;
+                            // LIFO: the left half is popped first, so results stay in order.
+                            ranges.push((mid, end));
+                            ranges.push((start, mid));
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let results = aggregate3Call::abi_decode_returns(&raw)?;
+                if results.len() != end - start {
+                    return Err(anyhow!("multicall returned {} results for {} calls", results.len(), end - start));
+                }
+                out.extend(results.into_iter().map(|r| r.success.then_some(r.returnData)));
             }
-            out.extend(results.into_iter().map(|r| r.success.then_some(r.returnData)));
         }
         Ok(out)
     }
@@ -314,6 +338,14 @@ fn receipt_summary(r: &serde_json::Value) -> (bool, bool, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multicall_gas_errors_are_recognised() {
+        assert!(is_out_of_gas("-32000 OUT OF GAS"));
+        assert!(is_out_of_gas("Gas required EXCEEDS: 50000000"));
+        assert!(!is_out_of_gas("execution reverted"));
+        assert!(!is_out_of_gas("HTTP 429: rate limit exceeded"));
+    }
 
     #[test]
     fn receipts_of_any_tx_type_are_read() {
