@@ -103,7 +103,7 @@ fn topic_addr(t: &str) -> Option<Address> {
 /// (an ordinary multi-hop user swap spends one token to get another).
 /// Bump when `analyze` changes what counts as an arb; rows recorded under an older rule are
 /// dropped at startup so the report never mixes the two.
-pub const RIVALS_VERSION: &str = "2";
+pub const RIVALS_VERSION: &str = "3";
 
 pub fn analyze(rc: &serde_json::Value, cand: &Candidate, base_fee: u128, oracle: &Oracle, weth: Address) -> Option<RivalArb> {
     if hex_u128(rc.get("status")) != Some(1) {
@@ -114,12 +114,14 @@ pub fn analyze(rc: &serde_json::Value, cand: &Candidate, base_fee: u128, oracle:
     let logs = rc.get("logs")?.as_array()?;
 
     let mut emitters = HashSet::new();
+    let mut loggers = HashSet::new(); // every contract that emitted a log in this tx
     let mut managers = HashSet::new(); // v4 PoolManagers: they emit Swap and pay out via take()
     let mut transfers = Vec::new();
     for l in logs {
         let topics: Vec<&str> = l.get("topics")?.as_array()?.iter().filter_map(|t| t.as_str()).collect();
         let Some(t0) = topics.first().and_then(|t| B256::from_str(t).ok()) else { continue };
         let emitter = addr(l.get("address"))?;
+        loggers.insert(emitter);
         if venue(t0).is_some() || t0 == SWAP_BALANCER {
             emitters.insert(emitter);
         }
@@ -133,10 +135,20 @@ pub fn analyze(rc: &serde_json::Value, cand: &Candidate, base_fee: u128, oracle:
         }
     }
 
-    // A payout address: paid by the bot contract, and not a pool or vault in this tx.
+    // A payout address: paid by the bot contract, never pays anyone itself, and emits no
+    // log. A venue we don't decode (Curve, Aave, a settlement contract) emits its own events
+    // or sends tokens back; taking it for the payout booked what the bot paid it as profit
+    // (live data 2026-12-05: a v3 -> v4 -> Curve cycle netting ~$58 was recorded as $4,980).
+    let senders: HashSet<Address> = transfers.iter().map(|(_, f, _, _)| *f).collect();
     let mut paid: HashMap<Address, u32> = HashMap::new();
     for (_, f, t, _) in &transfers {
-        if *f == to && *t != Address::ZERO && *t != from && !emitters.contains(t) {
+        if *f == to
+            && *t != Address::ZERO
+            && *t != from
+            && !emitters.contains(t)
+            && !loggers.contains(t)
+            && !senders.contains(t)
+        {
             *paid.entry(*t).or_default() += 1;
         }
     }
@@ -273,6 +285,24 @@ mod tests {
         assert!((a.profit_usd - 5.0).abs() < 1e-9, "{}", a.profit_usd);
         assert_eq!(a.unpriced, 0);
         assert_eq!(a.to, BOT.parse::<Address>().unwrap());
+    }
+
+    #[test]
+    fn undecoded_venue_is_not_the_payout() {
+        // USDC -> pool1 -> WETH -> CURVE -> USDC: Curve emits its own event, not a Swap we
+        // decode. Paying it must stay an outflow; the profit is the 2 USDC the bot keeps.
+        const CURVE: &str = "0x0000000000000000000000000000000000000c0e";
+        let rc = receipt(vec![
+            transfer(USDC, BOT, POOL1, 100_000_000),
+            transfer(WETH, POOL1, BOT, 1_000),
+            swap(POOL1),
+            transfer(WETH, BOT, CURVE, 1_000),
+            json!({"address": CURVE, "topics": [pad("0xabc")], "data": "0x"}),
+            transfer(USDC, CURVE, BOT, 102_000_000),
+        ]);
+        let a = analyze(&rc, &cand(), 0, &oracle(), WETH.parse().unwrap()).unwrap();
+        assert_eq!(a.payout, None);
+        assert!((a.profit_usd - 2.0).abs() < 1e-9, "{}", a.profit_usd);
     }
 
     #[test]
