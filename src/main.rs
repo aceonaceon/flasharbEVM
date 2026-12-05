@@ -80,9 +80,55 @@ fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// What to do after `fails` consecutive failures of the span `from..=to`.
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Retry,
+    /// Retry a narrower span ending here.
+    Narrow(u64),
+    /// Give up on blocks up to here and move on.
+    Skip { to: u64, archive: bool },
+}
+
+/// A batch that keeps failing must never freeze the chain: narrow it down to one
+/// block, then skip that block. A node that refuses old blocks ("archive") never
+/// will serve them, so jump to the head instead.
+fn next_action(fails: u32, from: u64, to: u64, latest: u64, err: &str) -> Action {
+    if fails < MAX_BATCH_FAILS {
+        return Action::Retry;
+    }
+    if err.to_ascii_lowercase().contains("archive") {
+        return if from < latest { Action::Skip { to: latest - 1, archive: true } } else { Action::Retry };
+    }
+    if from < to {
+        Action::Narrow(from + (to - from) / 2)
+    } else {
+        Action::Skip { to, archive: false }
+    }
+}
+
+const MAX_BATCH_FAILS: u32 = 5;
+
 #[cfg(test)]
 mod tests {
-    use super::BlockSpan;
+    use super::{next_action, Action, BlockSpan};
+
+    #[test]
+    fn repeated_failures_narrow_then_skip_one_block() {
+        assert_eq!(next_action(4, 10, 14, 20, "timeout"), Action::Retry);
+        assert_eq!(next_action(5, 10, 14, 20, "timeout"), Action::Narrow(12));
+        assert_eq!(next_action(5, 10, 11, 20, "timeout"), Action::Narrow(10));
+        assert_eq!(next_action(4, 10, 10, 20, "timeout"), Action::Retry);
+        assert_eq!(next_action(5, 10, 10, 20, "timeout"), Action::Skip { to: 10, archive: false });
+    }
+
+    #[test]
+    fn archive_errors_jump_to_the_head() {
+        let err = "HTTP 403: Archive requests require a personal token";
+        assert_eq!(next_action(4, 10, 12, 20, err), Action::Retry);
+        assert_eq!(next_action(5, 10, 12, 20, err), Action::Skip { to: 19, archive: true });
+        assert_eq!(next_action(5, 20, 20, 20, err), Action::Retry);
+    }
 
     #[test]
     fn block_span_interpolates() {
@@ -262,9 +308,12 @@ impl Runner {
         let mut next = self.start_block(latest).await?;
         // In-memory state is empty after every start, so warm up before recording.
         let start_ts = self.rpc.block_timestamp(next).await?;
-        let warm_until = start_ts + self.cfg.run.warmup_minutes * 60;
+        let warmup = self.cfg.run.warmup_minutes * 60;
+        let mut warm_until = start_ts + warmup;
         self.det.recording = false;
         let mut prev_ts = start_ts;
+        let mut retry_to: Option<u64> = None;
+        let mut fails = 0u32;
         let mut last_log = std::time::Instant::now();
         let mut last_report = std::time::Instant::now();
         let poll = Duration::from_millis(self.cfg.run.poll_ms);
@@ -292,25 +341,46 @@ impl Runner {
                 continue;
             }
             web::CHAIN_HEAD.store(latest, std::sync::atomic::Ordering::Relaxed);
-            let to = latest.min(next + self.cfg.rpc.max_log_range - 1);
-            let to_ts = match self.rpc.block_timestamp(to).await {
-                Ok(t) => t,
+            let max_to = next.saturating_add(self.cfg.rpc.max_log_range.saturating_sub(1));
+            let to = latest.min(retry_to.unwrap_or(max_to)).max(next);
+            let result = match self.rpc.block_timestamp(to).await {
+                Ok(to_ts) => {
+                    let span = BlockSpan { from: next, to, from_ts: prev_ts, to_ts };
+                    self.process(span).await.map(|n| (to_ts, n))
+                }
+                Err(e) => Err(e),
+            };
+            let (to, to_ts, recording, n_events) = match result {
+                Ok((to_ts, n)) => (to, to_ts, self.det.recording, n),
                 Err(e) => {
-                    warn!(error = %e, "block timestamp failed, retrying");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
+                    fails += 1;
+                    match next_action(fails, next, to, latest, &e.to_string()) {
+                        Action::Retry => {
+                            retry_to = Some(to);
+                            warn!(error = %e, from = next, to, fails, "batch failed, retrying");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            continue;
+                        }
+                        Action::Narrow(end) => {
+                            retry_to = Some(end);
+                            fails = 0;
+                            warn!(error = %e, from = next, to, retry_to = end, "batch keeps failing, retrying a narrower span");
+                            continue;
+                        }
+                        Action::Skip { to: end, archive } => {
+                            let end_ts = self.rpc.block_timestamp(end).await.unwrap_or(prev_ts);
+                            // Pool state missed these blocks: warm up again before recording.
+                            self.det.recording = false;
+                            warm_until = end_ts + warmup;
+                            warn!(error = %e, from = next, to = end, archive, "skipping span after repeated failures");
+                            (end, end_ts, false, 0)
+                        }
+                    }
                 }
             };
-            let span = BlockSpan { from: next, to, from_ts: prev_ts, to_ts };
-            let n_events = match self.process(span).await {
-                Ok(n) => n,
-                Err(e) => {
-                    warn!(error = %e, from = next, to, "batch failed, retrying");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-            };
-            self.ledger.add_coverage(next, to, prev_ts, to_ts, self.det.recording, n_events)?;
+            fails = 0;
+            retry_to = None;
+            self.ledger.add_coverage(next, to, prev_ts, to_ts, recording, n_events)?;
             self.ledger.set_last_block(to)?;
             prev_ts = to_ts;
             web::LAST_TS.store(to_ts, std::sync::atomic::Ordering::Relaxed);
@@ -353,9 +423,6 @@ impl Runner {
     async fn process(&mut self, span: BlockSpan) -> Result<u64> {
         let topics = events::log_topics(self.cfg.rivals.enabled || self.cfg.v4.enabled());
         let logs = self.rpc.pool_logs(span.from, span.to, &topics).await?;
-        if self.cfg.rivals.enabled && self.det.recording {
-            self.queue_rivals(&logs, &span)?;
-        }
         // v4 swaps count only when v4 is on and the log really comes from the PoolManager.
         let pm = self.cfg.v4.pool_manager.filter(|_| self.cfg.v4.enabled());
         let mut evs: Vec<_> = logs
@@ -405,6 +472,10 @@ impl Runner {
             }
         }
 
+        // Sample rivals only after pool resolution succeeded: a failure replays these logs.
+        if self.cfg.rivals.enabled && self.det.recording {
+            self.queue_rivals(&logs, &span)?;
+        }
         let mut unknown_counts: HashMap<Address, u64> = HashMap::new();
         let mut finished = Vec::new();
         for ev in &evs {
