@@ -8,8 +8,8 @@
 //!   it can absorb before leaving the bucket, and trades are capped there. That
 //!   makes CL profits a lower bound instead of a (sometimes wild) overestimate.
 //!
-//! Two constant-product legs compose into a single Möbius map, which gives the
-//! optimal input and profit in closed form (no numeric search on the hot path).
+//! Constant-product legs compose into a single Möbius map. Candidate CL routes
+//! can instead use initialized tick ranges and a bounded search on composed output.
 
 /// Virtual reserves plus the fraction of input that survives the fee (gamma = 1 - fee).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,23 +24,12 @@ pub struct Reserves {
 }
 
 impl Reserves {
+    #[cfg(test)]
     /// `tick_spacing` <= 0 means unknown: assume a single tick (most conservative).
     pub fn from_cl(sqrt_price_x96: f64, liquidity: f64, fee_ppm: u32, tick_spacing: i32) -> Option<Self> {
-        if !(sqrt_price_x96 > 0.0) || !(liquidity > 0.0) {
-            return None;
-        }
         let sqrt_p = sqrt_price_x96 / 2f64.powi(96);
-        let g = gamma(fee_ppm);
-        let ts = tick_spacing.max(1) as f64;
-        // Bucket [lo, lo + ts) containing the current tick; sqrt(1.0001^t) = 1.0001^(t/2).
-        let tick = (sqrt_p * sqrt_p).ln() / 1.0001f64.ln();
-        let lo = (tick / ts).floor() * ts;
-        let sqrt_lo = 1.0001f64.powf(lo / 2.0);
-        let sqrt_hi = 1.0001f64.powf((lo + ts) / 2.0);
-        // token1 in pushes the price up to the top edge; token0 in pushes it down to the bottom edge.
-        let cap_in1 = (liquidity * (sqrt_hi - sqrt_p)).max(0.0) / g;
-        let cap_in0 = (liquidity * (1.0 / sqrt_lo - 1.0 / sqrt_p)).max(0.0) / g;
-        Some(Self { r0: liquidity / sqrt_p, r1: liquidity * sqrt_p, gamma: g, cap_in0, cap_in1 })
+        let tick = (2.0 * sqrt_p.ln() / 0.0001_f64.ln_1p()).floor() as i32;
+        ClState { sqrt_price_x96, tick, liquidity: liquidity as u128 }.reserves(fee_ppm, tick_spacing)
     }
 
     pub fn from_v2(r0: f64, r1: f64, fee_ppm: u32) -> Option<Self> {
@@ -209,6 +198,163 @@ pub fn cycle_optimum(legs: &[Leg]) -> Option<(f64, f64)> {
     (d > 0.0 && profit > 0.0 && profit.is_finite()).then_some((d, profit))
 }
 
+/// The active side of an initialized tick is given by the event tick. At an
+/// exact boundary it cannot be inferred from the square-root price alone.
+#[derive(Clone, Copy, Debug)]
+pub struct ClState {
+    pub sqrt_price_x96: f64,
+    pub liquidity: u128,
+    pub tick: i32,
+}
+
+impl ClState {
+    pub fn reserves(self, fee_ppm: u32, tick_spacing: i32) -> Option<Reserves> {
+        let sqrt_p = self.sqrt_price_x96 / 2f64.powi(96);
+        let g = gamma(fee_ppm);
+        if !(sqrt_p > 0.0 && self.liquidity > 0 && g > 0.0) { return None; }
+        let liquidity = self.liquidity as f64;
+        let spacing = tick_spacing.max(1);
+        let low = self.tick.div_euclid(spacing) * spacing;
+        let sqrt_lo = sqrt_at(low.max(-887272));
+        let sqrt_hi = sqrt_at((low + spacing).min(887272));
+        Some(Reserves {
+            r0: liquidity / sqrt_p,
+            r1: liquidity * sqrt_p,
+            gamma: g,
+            cap_in0: (liquidity * (sqrt_p - sqrt_lo) / (sqrt_lo * sqrt_p)).max(0.0) / g,
+            cap_in1: (liquidity * (sqrt_hi - sqrt_p)).max(0.0) / g,
+        })
+    }
+}
+
+fn sqrt_at(tick: i32) -> f64 {
+    (0.0001_f64.ln_1p() * (tick as f64 / 2.0)).exp()
+}
+
+#[derive(Default, Debug)]
+pub struct TickRange {
+    pub low: i32,
+    pub high: i32,
+    pub net: std::collections::BTreeMap<i32, i128>,
+}
+
+/// Each segment's cap is in after-fee input units. A walk charges the fee once.
+struct Segment {
+    x_in: f64,
+    y_out: f64,
+    cap: f64,
+}
+
+pub struct Walk {
+    segments: Vec<Segment>,
+    gamma: f64,
+}
+
+impl Walk {
+    pub fn capped(leg: Leg) -> Self {
+        let segment = Segment { x_in: leg.x_in, y_out: leg.y_out, cap: leg.cap * leg.gamma };
+        Self { segments: vec![segment], gamma: leg.gamma }
+    }
+
+    pub fn from_ticks(state: ClState, range: &TickRange, zero_in: bool, gamma: f64) -> Option<Self> {
+        let edge = if zero_in { range.low } else { range.high };
+        let mut walk = Self { segments: Vec::new(), gamma };
+        let mut price = state.sqrt_price_x96 / 2f64.powi(96);
+        let mut liquidity = state.liquidity;
+        let mut cross = |tick: i32, delta: i128| -> Option<()> {
+            let end = sqrt_at(tick);
+            let has_width = if zero_in { end < price } else { end > price };
+            if liquidity > 0 && has_width {
+                walk.segments.push(Self::segment(price, end, liquidity as f64, zero_in));
+            }
+            // liquidityNet is added going right, subtracted going left.
+            if (delta >= 0) != zero_in {
+                liquidity = liquidity.checked_add(delta.unsigned_abs())?;
+            } else {
+                liquidity = liquidity.checked_sub(delta.unsigned_abs())?;
+            }
+            price = end;
+            Some(())
+        };
+        if zero_in {
+            for (&tick, &net) in range.net.range(..=state.tick).rev() {
+                if tick <= edge { break; }
+                cross(tick, net)?;
+            }
+        } else {
+            for (&tick, &net) in range.net.range((state.tick + 1)..) {
+                if tick >= edge { break; }
+                cross(tick, net)?;
+            }
+        }
+        cross(edge, 0)?;
+        Some(walk)
+    }
+
+    fn segment(start: f64, end: f64, l: f64, zero_in: bool) -> Segment {
+        let (x_in, y_out, cap) = if zero_in {
+            (l / start, l * start, l * (start - end) / (start * end))
+        } else {
+            (l * start, l / start, l * (end - start))
+        };
+        Segment { x_in, y_out, cap }
+    }
+
+    fn out(&self, amount: f64) -> f64 {
+        let mut remaining = self.gamma * amount;
+        let mut out = 0.0;
+        for s in &self.segments {
+            let used = remaining.min(s.cap);
+            out += s.y_out * used / (s.x_in + used);
+            if remaining <= used { break; }
+            remaining -= used;
+        }
+        out
+    }
+}
+
+pub fn tick_optimum(walks: &[Walk]) -> Option<(f64, f64)> {
+    let first = walks.first()?;
+    let mut hi = first.segments.iter().map(|s| s.cap).sum::<f64>() / first.gamma;
+    if hi.is_infinite() {
+        // V2 first: later legs cannot beat their initial marginal rates.
+        // Beyond this input even that optimistic output cannot cover the input.
+        let s = first.segments.first()?;
+        let mut rate = 1.0;
+        for w in &walks[1..] {
+            let seg = w.segments.first()?;
+            rate *= w.gamma * (seg.y_out / seg.x_in);
+        }
+        let max_out = walks[1..].iter().fold(s.y_out, |amount, w| w.out(amount));
+        hi = (s.y_out * rate - s.x_in / first.gamma).min(max_out);
+    }
+    if !(hi > 0.0 && hi.is_finite()) { return None; }
+    let profit = |d| walks.iter().fold(d, |amount, w| w.out(amount)) - d;
+    let ratio = (5f64.sqrt() - 1.0) / 2.0;
+    let mut lo = 0.0;
+    let (mut x, mut y) = (hi * (1.0 - ratio), hi * ratio);
+    let (mut px, mut py) = (profit(x), profit(y));
+    let mut best = (hi, profit(hi));
+    for _ in 0..60 {
+        for (d, p) in [(x, px), (y, py)] {
+            if p > best.1 { best = (d, p); }
+        }
+        if px < py {
+            (lo, x, px) = (x, y, py);
+            y = lo + ratio * (hi - lo);
+            py = profit(y);
+        } else {
+            (hi, y, py) = (y, x, px);
+            x = hi - ratio * (hi - lo);
+            px = profit(x);
+        }
+    }
+    for (d, p) in [(x, px), (y, py)] {
+        if p > best.1 { best = (d, p); }
+    }
+    (best.1 > 0.0 && best.1.is_finite()).then_some(best)
+}
+
 /// Relative price gap between two pools, in percent.
 pub fn gap_pct(p: &Reserves, q: &Reserves) -> f64 {
     let (a, b) = (p.price(), q.price());
@@ -218,6 +364,49 @@ pub fn gap_pct(p: &Reserves, q: &Reserves) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_segment_crossing_stops_at_fetched_edge() {
+        let walk = Walk {
+            segments: vec![Walk::segment(1.0, 2.0, 6.0, false), Walk::segment(2.0, 3.0, 12.0, false)],
+            gamma: 0.99,
+        };
+        assert!((walk.out(12.0 / 0.99) - 4.2).abs() < 1e-12);
+        assert!((walk.out(1e12) - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn constant_liquidity_walk_matches_closed_form() {
+        let state = ClState { sqrt_price_x96: 2f64.powi(96), liquidity: 100_000, tick: 0 };
+        let range = TickRange { low: -300, high: 300, net: [(-10, 0), (10, 0)].into_iter().collect() };
+        for zero_in in [true, false] {
+            let walk = Walk::from_ticks(state, &range, zero_in, 0.9995).unwrap();
+            let amount = 400.0;
+            let net = amount * 0.9995;
+            let expected = 100_000.0 * net / (100_000.0 + net);
+            assert!((walk.out(amount) / expected - 1.0).abs() < 1e-9);
+        }
+        // Deliberately put v2 first to exercise its finite search bound.
+        let v2 = Leg::of(&Reserves::from_v2(100_000.0, 102_000.0, 100).unwrap(), true);
+        let cl = Leg { x_in: 100_000.0, y_out: 100_000.0, gamma: 0.9995, cap: f64::INFINITY };
+        let walks = [Walk::capped(v2), Walk::from_ticks(state, &range, false, cl.gamma).unwrap()];
+        let (_, expected) = cycle_optimum(&[v2, cl]).unwrap();
+        assert!((tick_optimum(&walks).unwrap().1 / expected - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn boundary_tick_selects_active_side_and_signed_liquidity() {
+        let state = ClState { sqrt_price_x96: 2f64.powi(96), liquidity: 20_000, tick: -1 };
+        let range = TickRange { low: -5, high: 3, net: [(-2, -10000), (0, 10000)].into_iter().collect() };
+        let right = Walk::from_ticks(state, &range, false, 1.0).unwrap();
+        let left = Walk::from_ticks(state, &range, true, 1.0).unwrap();
+        assert_eq!(right.segments.len(), 1);
+        assert_eq!(right.segments[0].x_in, 30_000.0);
+        assert_eq!(left.segments.len(), 2);
+        assert_eq!(left.segments[1].x_in, 30_000.0 / sqrt_at(-2));
+        let expected = 30_000.0 * (1.0 - 1.0 / sqrt_at(3));
+        assert!((right.out(1e15) - expected).abs() < 1e-10);
+    }
 
     #[test]
     fn flipped_pool_quotes_the_same_trades() {
