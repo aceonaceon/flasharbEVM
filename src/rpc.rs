@@ -30,6 +30,7 @@ sol! {
 
 pub struct Rpc {
     provider: DynProvider,
+    tick_calls: std::sync::Mutex<std::collections::BTreeMap<i64, u64>>,
     min_gap: Duration,
     /// Current spacing between calls: grows on 429, shrinks back on success (like TCP AIMD).
     gap: Mutex<Duration>,
@@ -76,6 +77,7 @@ impl Rpc {
         let provider = ProviderBuilder::new().connect_http(url).erased();
         Ok(Self {
             provider,
+            tick_calls: Default::default(),
             timeout: Duration::from_secs(cfg.timeout_sec.max(1)),
             min_gap: Duration::from_secs_f64(1.0 / cfg.max_rps.max(1) as f64),
             gap: Mutex::new(Duration::from_secs_f64(1.0 / cfg.max_rps.max(1) as f64)),
@@ -237,11 +239,24 @@ impl Rpc {
         Ok(out)
     }
 
-    pub async fn call(&self, to: Address, data: Bytes) -> Result<Bytes> {
+    pub fn take_tick_calls(&self) -> std::collections::BTreeMap<i64, u64> {
+        std::mem::take(&mut *self.tick_calls.lock().expect("tick call counter"))
+    }
+
+    async fn call(&self, to: Address, data: Bytes, tick_block: Option<u64>) -> Result<Bytes> {
         let tx = TransactionRequest::default().to(to).input(data.into());
         self.retry("eth_call", || {
             let tx = tx.clone();
-            async move { Ok(self.provider.call(tx).await?) }
+            async move {
+                let call = self.provider.call(tx);
+                if let Some(block) = tick_block {
+                    let hour = crate::now_secs() / 3600;
+                    *self.tick_calls.lock().expect("tick call counter").entry(hour).or_default() += 1;
+                    Ok(call.block(block.into()).await?)
+                } else {
+                    Ok(call.await?)
+                }
+            }
         })
         .await
     }
@@ -250,6 +265,14 @@ impl Rpc {
     /// call reverted. A chunk that blows the node's gas cap is split until the offending
     /// call is alone, and that call alone yields None.
     pub async fn multicall(&self, calls: Vec<(Address, Bytes)>) -> Result<Vec<Option<Bytes>>> {
+        self.multicall_at(calls, None).await
+    }
+
+    pub async fn tick_multicall(&self, calls: Vec<(Address, Bytes)>, block: u64) -> Result<Vec<Option<Bytes>>> {
+        self.multicall_at(calls, Some(block)).await
+    }
+
+    async fn multicall_at(&self, calls: Vec<(Address, Bytes)>, tick_block: Option<u64>) -> Result<Vec<Option<Bytes>>> {
         let mut out = Vec::with_capacity(calls.len());
         for chunk in calls.chunks(MULTICALL_CHUNK) {
             let mut ranges = vec![(0, chunk.len())];
@@ -260,7 +283,7 @@ impl Rpc {
                         .map(|(t, d)| Call3 { target: *t, allowFailure: true, callData: d.clone() })
                         .collect(),
                 };
-                let raw = match self.call(MULTICALL3, req.abi_encode().into()).await {
+                let raw = match self.call(MULTICALL3, req.abi_encode().into(), tick_block).await {
                     Ok(raw) => raw,
                     Err(e) if is_out_of_gas(&e.to_string()) => {
                         if end - start == 1 {

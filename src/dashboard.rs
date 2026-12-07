@@ -430,6 +430,7 @@ mod tests {
                 major: false,
                 open_block: i,
                 open_tx: B256::ZERO,
+                depth_model: "capped",
                 gross_usd: 0.5 + i as f64 * 0.1,
                 peak_usd: 1.0,
                 gap_pct: 1.0,

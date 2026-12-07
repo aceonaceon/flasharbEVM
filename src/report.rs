@@ -148,6 +148,22 @@ pub fn render(c: &Connection, cfg: &Config) -> Result<String> {
     writeln!(o, "\n## 覆蓋範圍\n")?;
     writeln!(o, "- 記錄時數：{:.1} 小時，{} 個區塊", s.hours, s.blocks)?;
     writeln!(o, "- 已驗證池子：{}；被排除：{}", s.pools_verified, s.pools_rejected)?;
+    writeln!(o, "\n## Tick 深度查詢（最近 24 小時，含 RPC 重試及拆批）\n")?;
+    table(
+        c,
+        &mut o,
+        "WITH RECURSIVE hours(h) AS (
+           SELECT CAST(strftime('%s','now') AS INTEGER)/3600
+           UNION ALL SELECT h-1 FROM hours WHERE h > CAST(strftime('%s','now') AS INTEGER)/3600-23
+         ) SELECT strftime('%m-%d %H:00',h*3600,'unixepoch','+8 hours'), COALESCE(calls,0)
+           FROM hours LEFT JOIN tick_rpc_hours ON hour=h ORDER BY h DESC",
+        &["台灣時間", "Tick RPC 呼叫數"],
+    )?;
+    if cfg.chain.name.eq_ignore_ascii_case("Arbitrum") && c.prepare(
+        "SELECT 1 FROM tick_rpc_hours WHERE calls>2000 AND hour>=CAST(strftime('%s','now') AS INTEGER)/3600-23"
+    )?.exists([])? {
+        writeln!(o, "近 24 小時有時段超過每小時 2,000 次查詢。使用 arb1 公共 RPC 時，可提高 detect.min_tick_candidate_usd。\n")?;
+    }
     writeln!(o, "\n## 判斷指標（只有第二項決定結論）\n")?;
     writeln!(o, "| 指標 | 數值 | 門檻 |\n|---|---|---|")?;
     writeln!(o, "| 毛利中位數 | ${:.2} | ≥ ${:.2} |", quantile(&s.clean, 0.5), cfg.gate.min_median_gross_usd)?;
@@ -320,7 +336,7 @@ pub fn render(c: &Connection, cfg: &Config) -> Result<String> {
     )?;
     writeln!(
         o,
-        "## 已知的近似\n\n- CL 池用目前 tick 內的虛擬儲備估算，跨 tick 的大單會高估。\n- Aero CL 只算了 swap 前的 hook 費率，swap 後的加收沒算進去。\n- Algebra（Camelot v3）的動態費率只在發現池子時讀一次。\n- 「可爭取」是理論上限：還沒扣我們自己的延遲與勝率。"
+        "## 已知的近似\n\n- CL 候選路徑使用已查得的 tick 深度，範圍外的成交量視為零。Algebra 與 Aero CL 只估目前區間。\n- Aero CL 只算了 swap 前的 hook 費率，swap 後的加收沒算進去。\n- Algebra（Camelot v3）的動態費率只在發現池子時讀一次。\n- 「可爭取」是理論上限：還沒扣我們自己的延遲與勝率。"
     )?;
     Ok(o)
 }
@@ -351,6 +367,7 @@ mod tests {
             major: false,
             open_block: open,
             open_tx: B256::ZERO,
+            depth_model: "capped",
             gross_usd: gross,
             peak_usd: gross,
             gap_pct: 1.0,
@@ -395,7 +412,11 @@ mod tests {
         assert!(!v.pass);
         assert!(v.reasons.iter().any(|r| r.starts_with("參考") && r.contains("同一個區塊")));
 
+        let hour = crate::now_secs() / 3600;
+        l.bump_tick_calls(hour, 12).unwrap();
+        l.bump_tick_calls(hour, 22).unwrap();
         let md = render(&l.conn, &cfg).unwrap();
+        assert!(md.contains("Tick RPC 呼叫數") && md.contains("| 34 |"));
         assert!(md.contains("未通過"));
         assert!(md.contains("uniswap_v3"));
     }

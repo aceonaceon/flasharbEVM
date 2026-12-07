@@ -37,8 +37,13 @@ max_lookups_per_hour = 600
 # 有 hook 或動態手續費的池子不收（報價算不準）。
 pool_manager = "0x360e68faccca8ca495c1b759fd9eee466db9fb32"
 position_manager = "0xd88f38f930b7952f2db2432cb002e7abbf3dd869"
+state_view = "0x76fd297e2d437cd7f76d50f01afe6160f86e9990"
 
 [detect]
+# Initialized tick window on either side of the active tick.
+tick_spacings = 50
+# If tick RPC exceeds 2,000 calls/h, raise this above min_gross_usd.
+# min_tick_candidate_usd = 1.0
 # 單次套利毛利（已扣兩邊 swap fee）至少多少美元才算「機會」
 min_gross_usd = 0.15
 # 估計一筆兩腳套利的 gas 成本（美元），用來算淨利

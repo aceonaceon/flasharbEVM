@@ -1,4 +1,4 @@
-//! Opportunity detector. Pure logic, no I/O, so it is fully unit-testable.
+//! Opportunity detector. Tick reads are deferred until a route clears the uncapped filter.
 //!
 //! Events are applied in chain order. Pairs are only evaluated at transaction
 //! boundaries: a multi-hop router trade moves several pools inside one tx, and
@@ -13,8 +13,10 @@
 //! - `Organic`: ordinary flow moved one pool back;
 //! - `Stale`: still open after `STALE_BLOCKS` (tick-range limits, a bad token, etc.).
 
-use crate::amm::{best_arb, cycle_optimum, gap_pct, Leg, Reserves};
+use crate::amm::{best_arb, cycle_optimum, gap_pct, tick_optimum, ClState, Leg, Reserves, Walk};
 use crate::config::DetectCfg;
+use crate::depth::{Request, TickBook};
+use crate::rpc::Rpc;
 use crate::events::{PoolEvent, Update};
 use crate::price::Oracle;
 use alloy::primitives::{Address, B256};
@@ -77,6 +79,8 @@ pub struct Opportunity {
     pub major: bool,
     pub open_block: u64,
     pub open_tx: B256,
+    /// Model used for the opening gross. The peak can reflect later observations.
+    pub depth_model: &'static str,
     pub gross_usd: f64,
     pub peak_usd: f64,
     pub gap_pct: f64,
@@ -104,6 +108,18 @@ impl Opportunity {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Quote {
+    usd: f64,
+    model: &'static str,
+}
+
+impl Quote {
+    fn capped(usd: f64) -> Self {
+        Self { usd, model: "capped" }
+    }
+}
+
 struct Open {
     opp: Opportunity,
 }
@@ -113,6 +129,8 @@ struct CurrentTx {
     tx_index: u64,
     hash: B256,
     pools: Vec<Address>,
+    /// Liquidity-only updates reprice a route but do not identify an arbitrage taker.
+    traded: HashSet<Address>,
     senders: HashMap<Address, Address>,
 }
 
@@ -121,6 +139,9 @@ pub struct Detector {
     majors: HashSet<Address>,
     pools: HashMap<Address, PoolInfo>,
     state: HashMap<Address, Reserves>,
+    cl: HashMap<Address, ClState>,
+    pub ticks: TickBook,
+    charged_fees: HashMap<Address, u32>,
     by_pair: HashMap<(Address, Address), Vec<Address>>,
     by_token: HashMap<Address, Vec<Address>>,
     open: HashMap<Key, Open>,
@@ -145,6 +166,9 @@ impl Detector {
             majors: majors.into_iter().collect(),
             pools: HashMap::new(),
             state: HashMap::new(),
+            cl: HashMap::new(),
+            ticks: TickBook::default(),
+            charged_fees: HashMap::new(),
             by_pair: HashMap::new(),
             by_token: HashMap::new(),
             open: HashMap::new(),
@@ -219,9 +243,12 @@ impl Detector {
     }
 
     /// Apply one event. Returns opportunities that finished as a result.
-    pub fn on_event(&mut self, ev: &PoolEvent) -> Vec<Opportunity> {
+    pub async fn on_event(&mut self, ev: &PoolEvent, rpc: Option<&Rpc>) -> Vec<Opportunity> {
         let mut done = Vec::new();
-        let Some((fee, ts)) = self.pools.get(&ev.pool).map(|i| (i.fee_ppm, i.tick_spacing)) else { return done };
+        let Some(info) = self.pools.get(&ev.pool) else { return done };
+        let is_cl_event = matches!(ev.update, Update::Cl { .. } | Update::Liquidity { .. });
+        if info.is_cl != is_cl_event { return done; }
+        let (fee, ts, inverted) = (info.fee_ppm, info.tick_spacing, info.inverted);
         if let Update::V2Swap { in0, in1, out0, out1 } = ev.update {
             if self.measure_fee.contains_key(&ev.pool) {
                 self.on_v2_swap(ev.pool, in0, in1, out0, out1);
@@ -230,7 +257,7 @@ impl Detector {
         }
         let same_tx = matches!(&self.cur, Some(c) if c.block == ev.block && c.tx_index == ev.tx_index);
         if !same_tx {
-            done.extend(self.finish_tx());
+            done.extend(self.finish_tx(rpc).await);
             if ev.block != self.last_block {
                 done.extend(self.expire(ev.block));
                 self.last_block = ev.block;
@@ -240,12 +267,31 @@ impl Detector {
                 tx_index: ev.tx_index,
                 hash: ev.tx_hash,
                 pools: Vec::new(),
+                traded: HashSet::new(),
                 senders: HashMap::new(),
             });
         }
-        let inverted = self.pools.get(&ev.pool).is_some_and(|i| i.inverted);
         let reserves = match ev.update {
-            Update::Cl { sqrt_price_x96, liquidity, .. } => Reserves::from_cl(sqrt_price_x96, liquidity, fee, ts),
+            Update::Cl { sqrt_price_x96, liquidity, tick, fee: charged, .. } => {
+                self.ticks.invalidate(ev.pool);
+                let cl = ClState { sqrt_price_x96, liquidity, tick };
+                if let Some(fee) = charged { self.charged_fees.insert(ev.pool, fee); }
+                self.cl.insert(ev.pool, cl);
+                cl.reserves(charged.unwrap_or(fee), ts)
+            }
+            Update::Liquidity { lower, upper, delta } => {
+                self.ticks.invalidate(ev.pool);
+                let Some(cl) = self.cl.get_mut(&ev.pool) else { return done };
+                if (lower..upper).contains(&cl.tick) {
+                    let Some(liquidity) = cl.liquidity.checked_add_signed(delta) else {
+                        self.cl.remove(&ev.pool);
+                        self.state.remove(&ev.pool);
+                        return done;
+                    };
+                    cl.liquidity = liquidity;
+                }
+                cl.reserves(self.charged_fees.get(&ev.pool).copied().unwrap_or(fee), ts)
+            }
             Update::V2 { r0, r1 } => Reserves::from_v2(r0, r1, fee),
             Update::V2Swap { .. } => unreachable!("handled above"),
         }
@@ -262,6 +308,9 @@ impl Detector {
         if !cur.pools.contains(&ev.pool) {
             cur.pools.push(ev.pool);
         }
+        if !matches!(ev.update, Update::Liquidity { .. }) {
+            cur.traded.insert(ev.pool);
+        }
         if let Update::Cl { sender, .. } = ev.update {
             cur.senders.entry(ev.pool).or_insert(sender);
         }
@@ -269,7 +318,7 @@ impl Detector {
     }
 
     /// Flush the pending transaction (call at the end of a batch of logs).
-    pub fn finish_tx(&mut self) -> Vec<Opportunity> {
+    pub async fn finish_tx(&mut self, rpc: Option<&Rpc>) -> Vec<Opportunity> {
         let Some(cur) = self.cur.take() else { return Vec::new() };
         // Prices first, so this tx's own moves are valued consistently.
         for p in &cur.pools {
@@ -290,7 +339,7 @@ impl Detector {
                 if !seen.insert(key) {
                     continue;
                 }
-                if let Some(o) = self.evaluate(key, &cur) {
+                if let Some(o) = self.evaluate(key, &cur, rpc).await {
                     done.push(o);
                 }
             }
@@ -299,9 +348,9 @@ impl Detector {
         // Many triangles share one dislocation (every route through the moved pool sees it), so
         // per touched pool only the most profitable new one is opened; open ones are all tracked.
         let mut budget = MAX_TRIANGLES_PER_TX;
-        let mut best_new: Vec<(Key, f64)> = Vec::new();
+        let mut best_new: Vec<(Key, Quote)> = Vec::new();
         'tri: for p in &cur.pools {
-            let mut best: Option<(Key, f64)> = None;
+            let mut best: Option<(Key, Quote)> = None;
             let Some(ip) = self.pools.get(p) else { continue };
             for (a, b) in [(ip.token0, ip.token1), (ip.token1, ip.token0)] {
                 let rs = self.by_token.get(&a).cloned().unwrap_or_default();
@@ -325,11 +374,11 @@ impl Detector {
                         if !seen.insert(key) {
                             continue;
                         }
-                        let gross = self.gross_tri(&key);
+                        let gross = self.gross_tri(&key, &cur, rpc).await;
                         if self.open.contains_key(&key) {
-                            done.extend(self.update_open(key, gross, &cur));
+                            done.extend(self.update_open(key, gross.map(|q| q.usd), &cur));
                         } else if let Some(g) = gross {
-                            if best.is_none_or(|(_, b)| g > b) {
+                            if best.is_none_or(|(_, b)| g.usd > b.usd) {
                                 best = Some((key, g));
                             }
                         }
@@ -356,23 +405,24 @@ impl Detector {
             .copied()
             .collect();
         for key in touched {
-            let gross = self.gross_tri(&key);
-            done.extend(self.update_open(key, gross, &cur));
+            let gross = self.gross_tri(&key, &cur, rpc).await;
+            done.extend(self.update_open(key, gross.map(|q| q.usd), &cur));
         }
         done
     }
 
-    fn evaluate(&mut self, key: Key, cur: &CurrentTx) -> Option<Opportunity> {
+    async fn evaluate(&mut self, key: Key, cur: &CurrentTx, rpc: Option<&Rpc>) -> Option<Opportunity> {
         let (a, b) = (key[0], key[1]);
         let (ra, rb) = (self.state.get(&a).copied(), self.state.get(&b).copied());
         let gross = match (ra, rb) {
-            (Some(ra), Some(rb)) => self.gross_usd(a, &ra, &rb),
+            (Some(ra), Some(rb)) => self.pair_quote(a, b, &ra, &rb, cur, rpc).await,
             _ => None,
         };
         if self.open.contains_key(&key) {
-            return self.update_open(key, gross, cur);
+            return self.update_open(key, gross.map(|q| q.usd), cur);
         } else {
-            let g = gross?;
+            let quote = gross?;
+            let g = quote.usd;
             if !self.recording || g < self.cfg.min_gross_usd {
                 return None;
             }
@@ -398,6 +448,7 @@ impl Detector {
                 major: self.majors.contains(&ia.token0) && self.majors.contains(&ia.token1),
                 open_block: cur.block,
                 open_tx: cur.hash,
+                depth_model: quote.model,
                 gross_usd: g,
                 peak_usd: g,
                 gap_pct: gap,
@@ -425,7 +476,7 @@ impl Detector {
             _ => {
                 let mut opp = self.open.remove(&key).unwrap().opp;
                 let pools: Vec<Address> = key.iter().copied().filter(|p| *p != Address::ZERO).collect();
-                let touched_all = pools.iter().all(|p| cur.pools.contains(p));
+                let touched_all = pools.iter().all(|p| cur.traded.contains(p));
                 opp.close_block = cur.block;
                 opp.close_tx = Some(cur.hash);
                 opp.close_kind = if touched_all { CloseKind::Arb } else { CloseKind::Organic };
@@ -468,32 +519,90 @@ impl Detector {
         Some((tokens, routes))
     }
 
-    /// Best gross profit of a triangle in USD, valued in the first start token with a price.
-    fn gross_tri(&self, key: &Key) -> Option<f64> {
+    async fn pair_quote(
+        &mut self, a: Address, b: Address, ra: &Reserves, rb: &Reserves, cur: &CurrentTx, rpc: Option<&Rpc>,
+    ) -> Option<Quote> {
+        let capped = self.gross_usd(a, ra, rb).map(Quote::capped);
+        if !self.recording || capped.is_some_and(|q| q.usd >= self.cfg.min_gross_usd)
+            || !(self.ticks.targets.contains_key(&a) || self.ticks.targets.contains_key(&b)) {
+            return capped;
+        }
+        let info = self.pools.get(&a)?;
+        let (t0, t1) = (info.token0, info.token1);
+        let routes = [
+            [(a, t0), (b, t1)], [(a, t1), (b, t0)],
+            [(b, t0), (a, t1)], [(b, t1), (a, t0)],
+        ];
+        self.quote_routes(&routes, cur, rpc).await.or(capped)
+    }
+
+    async fn gross_tri(&mut self, key: &Key, cur: &CurrentTx, rpc: Option<&Rpc>) -> Option<Quote> {
         let (_, routes) = self.triangle(key)?;
-        let mut best: Option<f64> = None;
+        self.quote_routes(&routes, cur, rpc).await
+    }
+
+    /// All rotations of one pool set share the same tick reads. Finish the
+    /// cheap pass across start tokens before deciding whether to issue any RPC.
+    async fn quote_routes<const N: usize>(
+        &mut self, routes: &[[(Address, Address); N]], cur: &CurrentTx, rpc: Option<&Rpc>,
+    ) -> Option<Quote> {
+        let mut best: Option<Quote> = None;
+        let mut candidates = Vec::new();
+        let first = routes.first()?;
+        let eligible = self.recording && first.iter().any(|(p, _)| self.ticks.targets.contains_key(p));
+        let threshold = self.cfg.min_tick_candidate_usd.unwrap_or(0.0).max(self.cfg.min_gross_usd);
         for route in routes {
-            let start = route[0].1;
-            if self.oracle.usd_per_raw(start).is_none() {
-                continue;
-            }
-            let legs: Vec<Leg> = route
-                .iter()
-                .map(|(p, t_in)| {
-                    let r = self.state.get(p)?;
-                    Some(Leg::of(r, self.pools.get(p)?.token0 == *t_in))
-                })
-                .collect::<Option<_>>()?;
+            let Some(usd) = self.oracle.usd_per_raw(route[0].1) else { continue };
+            let legs: Vec<Leg> = route.iter().map(|(p, token)| {
+                Some(Leg::of(self.state.get(p)?, self.pools.get(p)?.token0 == *token))
+            }).collect::<Option<_>>()?;
             if let Some((_, profit)) = cycle_optimum(&legs) {
-                let usd = self.oracle.usd(start, profit)?;
-                best = Some(best.map_or(usd, |b: f64| b.max(usd)));
+                let gross = profit * usd;
+                if best.is_none_or(|q| gross > q.usd) { best = Some(Quote::capped(gross)); }
+            }
+            if !eligible || best.is_some_and(|q| q.usd >= self.cfg.min_gross_usd) { continue; }
+            let mut free = legs.clone();
+            for (leg, (p, _)) in free.iter_mut().zip(route) {
+                if self.ticks.targets.contains_key(p) { leg.cap = f64::INFINITY; }
+            }
+            if cycle_optimum(&free).is_some_and(|(_, p)| p * usd >= threshold) {
+                candidates.push((route, legs, usd));
+            }
+        }
+        if candidates.is_empty() || best.is_some_and(|q| q.usd >= self.cfg.min_gross_usd) {
+            return best;
+        }
+        let requests = first.iter().filter_map(|&(pool, _)| {
+            let target = *self.ticks.targets.get(&pool)?;
+            Some(Request { pool, target, state: self.cl[&pool], spacing: self.pools[&pool].tick_spacing })
+        }).collect();
+        self.ticks.load(rpc, cur.block, cur.tx_index, self.cfg.tick_spacings, requests).await;
+        for (route, legs, usd) in candidates {
+            let mut walks = Vec::with_capacity(N);
+            for (&(p, token), leg) in route.iter().zip(legs) {
+                if self.ticks.targets.contains_key(&p) {
+                    let Some(range) = self.ticks.range(p) else { return best };
+                    let pool = &self.pools[&p];
+                    let zero_in = (token == pool.token0) != pool.inverted;
+                    let Some(walk) = Walk::from_ticks(self.cl[&p], range, zero_in, leg.gamma) else { return best };
+                    walks.push(walk);
+                } else {
+                    walks.push(Walk::capped(leg));
+                }
+            }
+            if let Some((_, profit)) = tick_optimum(&walks) {
+                let gross = profit * usd;
+                if best.is_none_or(|q| gross > q.usd) {
+                    best = Some(Quote { usd: gross, model: "ticks" });
+                }
             }
         }
         best
     }
 
     /// Open a triangle seen at `g` USD gross, if it clears the bars a pair has to clear.
-    fn open_tri(&mut self, key: Key, g: f64, cur: &CurrentTx) -> Option<()> {
+    fn open_tri(&mut self, key: Key, quote: Quote, cur: &CurrentTx) -> Option<()> {
+        let g = quote.usd;
         if !self.recording || g < self.cfg.min_gross_usd {
             return None;
         }
@@ -530,6 +639,7 @@ impl Detector {
             major: tokens.iter().all(|t| self.majors.contains(t)),
             open_block: cur.block,
             open_tx: cur.hash,
+            depth_model: quote.model,
             gross_usd: g,
             peak_usd: g,
             gap_pct: gap,
@@ -585,6 +695,8 @@ mod tests {
     fn cfg() -> DetectCfg {
         DetectCfg {
             min_gross_usd: 0.15,
+            tick_spacings: 50,
+            min_tick_candidate_usd: None,
             gas_cost_usd: 0.03,
             suspect_gap_pct: 30.0,
             min_pool_liquidity_usd: 1000.0,
@@ -625,19 +737,19 @@ mod tests {
     // 10,000 TOK vs 10,000 USDC => $1 per TOK, $20k depth.
     const BAL: (f64, f64) = (10_000e18, 10_000e6);
 
-    #[test]
-    fn opens_on_gap_and_classifies_arb_close() {
+    #[tokio::test]
+    async fn opens_on_gap_and_classifies_arb_close() {
         let mut d = det();
-        assert!(d.on_event(&sync(1, 0, 10, BAL.0, BAL.1)).is_empty());
-        assert!(d.on_event(&sync(1, 1, 11, BAL.0, BAL.1)).is_empty());
+        assert!(d.on_event(&sync(1, 0, 10, BAL.0, BAL.1), None).await.is_empty());
+        assert!(d.on_event(&sync(1, 1, 11, BAL.0, BAL.1), None).await.is_empty());
         // A big buy on pool 11 pushes TOK to ~$1.02 there.
-        d.on_event(&sync(2, 0, 11, 9_900e18, 10_101e6));
-        assert!(d.finish_tx().is_empty());
+        d.on_event(&sync(2, 0, 11, 9_900e18, 10_101e6), None).await;
+        assert!(d.finish_tx(None).await.is_empty());
         assert_eq!(d.open_count(), 1);
         // Next block, one tx touches both pools and restores parity.
-        assert!(d.on_event(&sync(3, 0, 10, 9_950e18, 10_050e6)).is_empty());
-        assert!(d.on_event(&sync(3, 0, 11, 9_950e18, 10_050e6)).is_empty());
-        let done = d.finish_tx();
+        assert!(d.on_event(&sync(3, 0, 10, 9_950e18, 10_050e6), None).await.is_empty());
+        assert!(d.on_event(&sync(3, 0, 11, 9_950e18, 10_050e6), None).await.is_empty());
+        let done = d.finish_tx(None).await;
         assert_eq!(done.len(), 1);
         let o = &done[0];
         assert_eq!(o.close_kind, CloseKind::Arb);
@@ -647,61 +759,61 @@ mod tests {
         assert!(o.gross_usd > 0.15 && o.gross_usd < 50.0, "gross {}", o.gross_usd);
     }
 
-    #[test]
-    fn intra_tx_moves_are_not_opportunities() {
+    #[tokio::test]
+    async fn intra_tx_moves_are_not_opportunities() {
         let mut d = det();
-        d.on_event(&sync(1, 0, 10, BAL.0, BAL.1));
-        d.on_event(&sync(1, 1, 11, BAL.0, BAL.1));
+        d.on_event(&sync(1, 0, 10, BAL.0, BAL.1), None).await;
+        d.on_event(&sync(1, 1, 11, BAL.0, BAL.1), None).await;
         // A router moves pool 11 then pool 10 by the same amount in ONE tx.
-        d.on_event(&sync(2, 0, 11, 9_900e18, 10_101e6));
-        d.on_event(&sync(2, 0, 10, 9_900e18, 10_101e6));
-        d.finish_tx();
+        d.on_event(&sync(2, 0, 11, 9_900e18, 10_101e6), None).await;
+        d.on_event(&sync(2, 0, 10, 9_900e18, 10_101e6), None).await;
+        d.finish_tx(None).await;
         assert_eq!(d.open_count(), 0);
     }
 
-    #[test]
-    fn organic_close_and_same_block() {
+    #[tokio::test]
+    async fn organic_close_and_same_block() {
         let mut d = det();
-        d.on_event(&sync(1, 0, 10, BAL.0, BAL.1));
-        d.on_event(&sync(1, 1, 11, BAL.0, BAL.1));
-        d.on_event(&sync(2, 0, 11, 9_900e18, 10_101e6));
+        d.on_event(&sync(1, 0, 10, BAL.0, BAL.1), None).await;
+        d.on_event(&sync(1, 1, 11, BAL.0, BAL.1), None).await;
+        d.on_event(&sync(2, 0, 11, 9_900e18, 10_101e6), None).await;
         // Same block, a seller pushes pool 11 back: organic, same block.
-        let done = d.on_event(&sync(2, 1, 11, BAL.0, BAL.1));
+        let done = d.on_event(&sync(2, 1, 11, BAL.0, BAL.1), None).await;
         let mut done = done;
-        done.extend(d.finish_tx());
+        done.extend(d.finish_tx(None).await);
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].close_kind, CloseKind::Organic);
         assert!(done[0].same_block());
     }
 
-    #[test]
-    fn warmup_records_nothing_and_stale_expires() {
+    #[tokio::test]
+    async fn warmup_records_nothing_and_stale_expires() {
         let mut d = det();
         d.recording = false;
-        d.on_event(&sync(1, 0, 10, BAL.0, BAL.1));
-        d.on_event(&sync(1, 1, 11, 9_900e18, 10_101e6));
-        d.finish_tx();
+        d.on_event(&sync(1, 0, 10, BAL.0, BAL.1), None).await;
+        d.on_event(&sync(1, 1, 11, 9_900e18, 10_101e6), None).await;
+        d.finish_tx(None).await;
         assert_eq!(d.open_count(), 0);
 
         d.recording = true;
-        d.on_event(&sync(2, 0, 11, 9_890e18, 10_111e6));
-        d.finish_tx();
+        d.on_event(&sync(2, 0, 11, 9_890e18, 10_111e6), None).await;
+        d.finish_tx(None).await;
         assert_eq!(d.open_count(), 1);
-        let done = d.on_event(&sync(2 + STALE_BLOCKS + 1, 0, 10, BAL.0, BAL.1));
+        let done = d.on_event(&sync(2 + STALE_BLOCKS + 1, 0, 10, BAL.0, BAL.1), None).await;
         assert!(done.iter().any(|o| o.close_kind == CloseKind::Stale));
     }
 
-    #[test]
-    fn shallow_pools_are_ignored() {
+    #[tokio::test]
+    async fn shallow_pools_are_ignored() {
         let mut d = det();
-        d.on_event(&sync(1, 0, 10, 100e18, 100e6)); // $200 depth
-        d.on_event(&sync(1, 1, 11, 90e18, 111e6));
-        d.finish_tx();
+        d.on_event(&sync(1, 0, 10, 100e18, 100e6), None).await; // $200 depth
+        d.on_event(&sync(1, 1, 11, 90e18, 111e6), None).await;
+        d.finish_tx(None).await;
         assert_eq!(d.open_count(), 0);
     }
 
-    #[test]
-    fn triangle_opens_once_and_closes_as_arb() {
+    #[tokio::test]
+    async fn triangle_opens_once_and_closes_as_arb() {
         let mut d = det();
         // WETH/TOK (pool 20) and WETH/USDC (pool 30) complete TOK/USDC/WETH triangles with 10 and 11.
         for (p, t1) in [(20u8, TOK), (30u8, USDC)] {
@@ -717,15 +829,15 @@ mod tests {
             });
         }
         // $2000 WETH, $1 TOK everywhere.
-        d.on_event(&sync(1, 0, 30, 10e18, 20_000e6));
-        d.on_event(&sync(1, 1, 10, BAL.0, BAL.1));
-        d.on_event(&sync(1, 2, 11, BAL.0, BAL.1));
-        d.on_event(&sync(1, 3, 20, 10e18, 20_000e18));
-        d.finish_tx();
+        d.on_event(&sync(1, 0, 30, 10e18, 20_000e6), None).await;
+        d.on_event(&sync(1, 1, 10, BAL.0, BAL.1), None).await;
+        d.on_event(&sync(1, 2, 11, BAL.0, BAL.1), None).await;
+        d.on_event(&sync(1, 3, 20, 10e18, 20_000e18), None).await;
+        d.finish_tx(None).await;
         assert_eq!(d.open_count(), 0);
         // TOK gets 5% cheaper in WETH terms on pool 20 only: one triangle opens (best of 10/11).
-        d.on_event(&sync(2, 0, 20, 10.25e18, 20_500e18 * 1.025));
-        d.finish_tx();
+        d.on_event(&sync(2, 0, 20, 10.25e18, 20_500e18 * 1.025), None).await;
+        d.finish_tx(None).await;
         assert_eq!(d.open_count(), 1, "one dislocation, one opportunity");
         // A bot trades through all three pools of that triangle and restores parity.
         let key = *d.open.keys().next().unwrap();
@@ -735,9 +847,9 @@ mod tests {
                 30 => (10e18, 20_000e6),
                 _ => BAL,
             };
-            d.on_event(&PoolEvent { log_index: i as u64, ..sync(3, 0, p.0[0], r0, r1) });
+            d.on_event(&PoolEvent { log_index: i as u64, ..sync(3, 0, p.0[0], r0, r1) }, None).await;
         }
-        let done = d.finish_tx();
+        let done = d.finish_tx(None).await;
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].hops(), 3);
         assert_eq!(done[0].close_kind, CloseKind::Arb);
@@ -745,8 +857,35 @@ mod tests {
         assert!(!done[0].major);
     }
 
-    #[test]
-    fn guessed_v2_fee_is_replaced_by_the_measured_one() {
+    #[tokio::test]
+    async fn v4_total_fee_only_changes_that_pools_pricing() {
+        let mut d = det();
+        let p = addr(10);
+        let info = d.pools.get_mut(&p).unwrap();
+        info.venue = "uniswap_v4".into();
+        info.is_cl = true;
+        info.fee_ppm = 500;
+        info.tick_spacing = 10;
+        let mut ev = sync(1, 0, 10, 0.0, 0.0);
+        ev.v4 = Some((B256::repeat_byte(10), addr(99)));
+        ev.update = Update::Cl {
+            sqrt_price_x96: 2f64.powi(96), liquidity: 10_000, tick: 0,
+            fee: Some(625), sender: addr(8),
+        };
+        d.on_event(&sync(1, 0, 11, BAL.0, BAL.1), None).await;
+        d.on_event(&ev, None).await;
+        assert_eq!(d.state[&p].gamma, crate::amm::gamma(625));
+        assert_eq!(d.state[&addr(11)].gamma, crate::amm::gamma(3000));
+        ev.update = Update::Liquidity { lower: -10, upper: 10, delta: 500 };
+        d.on_event(&ev, None).await;
+        assert_eq!(d.cl[&p].liquidity, 10_500);
+        assert_eq!(d.state[&p].gamma, crate::amm::gamma(625));
+        assert_eq!(d.pools[&p].fee_ppm, 500);
+        assert!(d.fee_changes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn guessed_v2_fee_is_replaced_by_the_measured_one() {
         let mut d = det();
         d.measure_fee(addr(10));
         let (mut x, mut y) = BAL;
@@ -756,22 +895,22 @@ mod tests {
             let dy = (y * 0.9975 * dx / (x + 0.9975 * dx)).floor();
             x += dx;
             y -= dy;
-            d.on_event(&sync(2 + i, 0, 10, x, y));
+            d.on_event(&sync(2 + i, 0, 10, x, y), None).await;
             d.on_event(&PoolEvent {
                 log_index: 1,
                 update: Update::V2Swap { in0: dx, in1: 0.0, out0: 0.0, out1: dy },
                 ..sync(2 + i, 0, 10, 0.0, 0.0)
-            });
+            }, None).await;
         }
         assert_eq!(d.fee_changes, vec![(addr(10), 2500)]);
         assert_eq!(d.pools[&addr(10)].fee_ppm, 2500);
         assert!((d.state[&addr(10)].gamma - 0.9975).abs() < 1e-12);
     }
 
-    #[test]
-    fn unknown_pools_are_ignored() {
+    #[tokio::test]
+    async fn unknown_pools_are_ignored() {
         let mut d = det();
-        assert!(d.on_event(&sync(1, 0, 99, BAL.0, BAL.1)).is_empty());
-        assert!(d.finish_tx().is_empty());
+        assert!(d.on_event(&sync(1, 0, 99, BAL.0, BAL.1), None).await.is_empty());
+        assert!(d.finish_tx(None).await.is_empty());
     }
 }

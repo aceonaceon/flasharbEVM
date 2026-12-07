@@ -30,6 +30,7 @@ pub struct V4Cfg {
     /// Off when unset.
     pub pool_manager: Option<Address>,
     pub position_manager: Option<Address>,
+    pub state_view: Option<Address>,
 }
 
 impl V4Cfg {
@@ -138,6 +139,10 @@ pub struct RunCfg {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DetectCfg {
     pub min_gross_usd: f64,
+    #[serde(default = "default_tick_spacings")]
+    pub tick_spacings: u32,
+    /// Optional higher bar for RPC reads on a rate-limited endpoint.
+    pub min_tick_candidate_usd: Option<f64>,
     pub gas_cost_usd: f64,
     pub suspect_gap_pct: f64,
     pub min_pool_liquidity_usd: f64,
@@ -149,6 +154,10 @@ pub struct DetectCfg {
     /// (Arbitrum conditional txs, private bundles); a little gas on Base / Optimism / Polygon.
     #[serde(default)]
     pub fail_cost_usd: f64,
+}
+
+fn default_tick_spacings() -> u32 {
+    50
 }
 
 fn default_stale_blocks() -> u64 {
@@ -208,6 +217,12 @@ impl Config {
                 cfg.rpc.url = url;
             }
         }
+        // Older Arbitrum configs predate the optional StateView field.
+        if cfg.v4.state_view.is_none() && cfg.chain.name.eq_ignore_ascii_case("Arbitrum")
+            && cfg.v4.pool_manager == Some(alloy::primitives::address!("360e68faccca8ca495c1b759fd9eee466db9fb32")) {
+            cfg.v4.state_view = Some(alloy::primitives::address!("76fd297e2d437cd7f76d50f01afe6160f86e9990"));
+        }
+        anyhow::ensure!(cfg.detect.tick_spacings > 0, "detect.tick_spacings must be positive");
         Ok(cfg)
     }
 
@@ -230,6 +245,8 @@ mod tests {
         assert_eq!(cfg.chain.name, "Arbitrum");
         assert_eq!(cfg.web.peers.len(), 5);
         assert_eq!(cfg.detect.fail_cost_usd, 0.0);
+        assert_eq!(cfg.detect.tick_spacings, 50);
+        assert!(cfg.v4.state_view.is_some());
     }
 
     #[test]

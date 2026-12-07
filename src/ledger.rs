@@ -62,6 +62,9 @@ impl BlockStats {
     }
 }
 
+/// Version of opportunity pricing, independent of classifier/rival resets.
+pub const DEPTH_VERSION: &str = "1";
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pools (
@@ -102,6 +105,7 @@ CREATE TABLE IF NOT EXISTS rival_arbs (
 );
 CREATE INDEX IF NOT EXISTS rival_ts ON rival_arbs(ts);
 -- Per hour: multi-swap txs seen, how many receipts we read, and the sampling rate used.
+CREATE TABLE IF NOT EXISTS tick_rpc_hours (hour INTEGER PRIMARY KEY, calls INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS rival_sampling (
   hour INTEGER PRIMARY KEY, seen INTEGER NOT NULL, sampled INTEGER NOT NULL, arbs INTEGER NOT NULL, rate REAL NOT NULL
 );
@@ -117,6 +121,10 @@ CREATE TABLE IF NOT EXISTS closer_txs (
 
 /// Columns added after the first release. Each step is idempotent.
 fn migrate(conn: &Connection) -> Result<()> {
+    if !conn.prepare("SELECT 1 FROM pragma_table_info('opportunities') WHERE name='depth_model'")?.exists([])? {
+        conn.execute_batch("ALTER TABLE opportunities ADD COLUMN depth_model TEXT NOT NULL DEFAULT 'capped'
+                            CHECK (depth_model IN ('capped','ticks'));")?;
+    }
     let has_open_ts: bool = conn
         .prepare("SELECT 1 FROM pragma_table_info('opportunities') WHERE name='open_ts'")?
         .exists([])?;
@@ -198,7 +206,7 @@ impl Ledger {
         self.conn.execute_batch(
             "DELETE FROM pools; DELETE FROM unknown_factories; DELETE FROM coverage;
              DELETE FROM opportunities; DELETE FROM closer_txs; DELETE FROM block_stats; DELETE FROM meta;
-             DELETE FROM rival_arbs; DELETE FROM rival_sampling; DELETE FROM price_ticks;",
+             DELETE FROM rival_arbs; DELETE FROM rival_sampling; DELETE FROM price_ticks; DELETE FROM tick_rpc_hours;",
         )?;
         Ok(())
     }
@@ -315,8 +323,8 @@ impl Ledger {
         self.conn.execute(
             "INSERT INTO opportunities(pool_a,pool_b,venue_a,venue_b,token0,token1,major,open_block,open_tx,
                gross_usd,peak_usd,gap_pct,suspect,min_depth_usd,close_block,close_tx,close_kind,closer_sender,
-               delay_blocks,same_block,recorded_at,open_ts,hops,pool_c,venue_c,token2)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+               delay_blocks,same_block,recorded_at,open_ts,hops,pool_c,venue_c,token2,depth_model)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
             params![
                 s(o.pool_a),
                 s(o.pool_b),
@@ -343,7 +351,8 @@ impl Ledger {
                 o.hops() as i64,
                 o.pool_c.map(s),
                 o.venue_c.clone(),
-                o.token2.map(s)
+                o.token2.map(s),
+                o.depth_model
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -402,6 +411,15 @@ impl Ledger {
         Ok(())
     }
 
+    pub fn bump_tick_calls(&self, hour: i64, calls: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO tick_rpc_hours(hour,calls) VALUES(?1,?2)
+             ON CONFLICT(hour) DO UPDATE SET calls=calls+excluded.calls",
+            params![hour, calls as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_price_tick(&self, ts: i64, eth_usd: f64) -> Result<()> {
         self.conn.execute("INSERT OR REPLACE INTO price_ticks(ts,eth_usd) VALUES(?1,?2)", params![ts, eth_usd])?;
         Ok(())
@@ -436,6 +454,24 @@ mod tests {
         assert_eq!(b, BlockStats { block: 7, txs: 4, calls: 3, reverted: 2, gas: 21_180, reverted_gas: 80 });
     }
     use crate::detector::CloseKind;
+
+    #[test]
+    fn depth_migration_preserves_historical_gross_and_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch("INSERT INTO opportunities(
+            pool_a,pool_b,venue_a,venue_b,token0,token1,major,open_block,open_tx,
+            gross_usd,peak_usd,gap_pct,suspect,min_depth_usd,close_block,close_kind,
+            delay_blocks,same_block,recorded_at)
+            VALUES ('a','b','v','w','0','1',1,7,'tx',42.5,44,1,0,3000,8,'arb',1,0,99);").unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let row: (i64, f64, String) = conn.query_row(
+            "SELECT id,gross_usd,depth_model FROM opportunities", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(row, (1, 42.5, "capped".into()));
+    }
 
     #[test]
     fn roundtrip_pool_and_opportunity() {
@@ -473,6 +509,7 @@ mod tests {
             major: false,
             open_block: 10,
             open_tx: B256::ZERO,
+            depth_model: "ticks",
             gross_usd: 1.0,
             peak_usd: 1.2,
             gap_pct: 1.0,
@@ -485,6 +522,8 @@ mod tests {
         };
         let id = l.insert_opportunity(&o, 0, 0).unwrap();
         assert!(id > 0);
+        let model: String = l.conn.query_row("SELECT depth_model FROM opportunities WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(model, "ticks");
         l.bump_unknown_factory(Address::repeat_byte(5), 3).unwrap();
         l.bump_unknown_factory(Address::repeat_byte(5), 4).unwrap();
         let n: i64 = l.conn.query_row("SELECT events FROM unknown_factories", [], |r| r.get(0)).unwrap();

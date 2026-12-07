@@ -5,6 +5,7 @@ mod amm;
 mod config;
 mod dashboard;
 mod detector;
+mod depth;
 mod events;
 mod ledger;
 mod pools;
@@ -19,7 +20,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use config::Config;
 use detector::{CloseKind, Detector};
-use ledger::{BlockStats, CloserTx, Ledger};
+use depth::Target;
+use ledger::{BlockStats, CloserTx, Ledger, PoolRow};
 use price::Oracle;
 use rpc::Rpc;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -208,6 +210,16 @@ impl RivalSampler {
     }
 }
 
+fn register_pool(det: &mut Detector, row: PoolRow, cfg: &Config) {
+    if row.note.starts_with("fee from config") {
+        det.measure_fee(row.info.address);
+    }
+    if let Some(target) = Target::for_pool(&row, cfg) {
+        det.ticks.targets.insert(row.info.address, target);
+    }
+    det.add_pool(row.info);
+}
+
 async fn run(cfg: Config) -> Result<()> {
     let rpc = Rpc::new(&cfg.rpc)?;
     let ledger = Ledger::open(cfg.run.db_path.as_ref())?;
@@ -231,6 +243,9 @@ async fn run(cfg: Config) -> Result<()> {
         ledger.reset()?;
         ledger.set_meta("classifier_version", &want)?;
     }
+    if ledger.meta("depth_version")?.as_deref() != Some(ledger::DEPTH_VERSION) {
+        ledger.set_meta("depth_version", ledger::DEPTH_VERSION)?;
+    }
     if ledger.meta("rivals_version")?.as_deref() != Some(rivals::RIVALS_VERSION) {
         // Rival rows are only a sample of the last hours; drop ones judged by an older rule.
         ledger.clear_rivals()?;
@@ -247,10 +262,7 @@ async fn run(cfg: Config) -> Result<()> {
         }
         classified.insert(row.info.address);
         if row.verified {
-            if row.note.starts_with("fee from config") {
-                det.measure_fee(row.info.address);
-            }
-            det.add_pool(row.info);
+            register_pool(&mut det, row, &cfg);
         } else {
             rejected_factory.insert(row.info.address, row.factory);
         }
@@ -436,6 +448,7 @@ impl Runner {
         let unknown: Vec<Address> = {
             let mut seen = HashSet::new();
             evs.iter()
+                .filter(|e| !matches!(e.update, events::Update::Liquidity { .. }))
                 .filter(|e| !self.classified.contains(&e.pool) && seen.insert(e.pool))
                 .filter_map(|e| match e.v4 {
                     Some((id, _)) => {
@@ -451,7 +464,7 @@ impl Runner {
                 self.ledger.upsert_pool(&row)?;
                 self.classified.insert(row.info.address);
                 if row.verified {
-                    self.det.add_pool(row.info);
+                    register_pool(&mut self.det, row, &self.cfg);
                 } else {
                     self.rejected_factory.insert(row.info.address, row.factory);
                 }
@@ -462,10 +475,7 @@ impl Runner {
                 self.ledger.upsert_pool(&row)?;
                 self.classified.insert(row.info.address);
                 if row.verified {
-                    if row.note.starts_with("fee from config") {
-                        self.det.measure_fee(row.info.address);
-                    }
-                    self.det.add_pool(row.info);
+                    register_pool(&mut self.det, row, &self.cfg);
                 } else {
                     self.rejected_factory.insert(row.info.address, row.factory);
                 }
@@ -478,6 +488,7 @@ impl Runner {
         }
         let mut unknown_counts: HashMap<Address, u64> = HashMap::new();
         let mut finished = Vec::new();
+        self.det.ticks.prepare_batch(&evs);
         for ev in &evs {
             if let Some(f) = self.rejected_factory.get(&ev.pool) {
                 if ev.v4.is_none() {
@@ -485,12 +496,15 @@ impl Runner {
                 }
                 continue;
             }
-            finished.extend(self.det.on_event(ev));
+            finished.extend(self.det.on_event(ev, Some(&self.rpc)).await);
         }
         // `to` is a whole block, so the last tx is complete.
-        finished.extend(self.det.finish_tx());
+        finished.extend(self.det.finish_tx(Some(&self.rpc)).await);
 
         let now = now_secs();
+        for (hour, calls) in self.rpc.take_tick_calls() {
+            self.ledger.bump_tick_calls(hour, calls)?;
+        }
         let tx = self.ledger.conn.unchecked_transaction()?;
         for (pool, fee) in std::mem::take(&mut self.det.fee_changes) {
             self.ledger.set_pool_fee(pool, fee)?;

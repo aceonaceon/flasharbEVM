@@ -2,6 +2,13 @@
 
 use alloy::primitives::{b256, Address, B256, U256};
 use alloy::rpc::types::Log;
+use alloy::sol_types::SolEvent;
+
+alloy::sol! {
+    event Mint(address sender, address indexed owner, int24 indexed tickLower, int24 indexed tickUpper, uint128 amount, uint256 amount0, uint256 amount1);
+    event Burn(address indexed owner, int24 indexed tickLower, int24 indexed tickUpper, uint128 amount, uint256 amount0, uint256 amount1);
+    event ModifyLiquidity(bytes32 indexed id, address indexed sender, int24 tickLower, int24 tickUpper, int256 liquidityDelta, bytes32 salt);
+}
 
 /// Swap(address,address,int256,int256,uint160,uint128,int24): Uniswap v3, Algebra (Camelot v3), Aero CL.
 pub const SWAP_V3: B256 = b256!("c42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67");
@@ -23,14 +30,15 @@ pub const SWAP_PANCAKE_V3: B256 = b256!("19b47279256b2a23a1665c810c8d55a1758940e
 pub const SWAP_V4: B256 = b256!("40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f");
 
 /// Topics the detector reads.
-pub const TOPICS: [B256; 5] = [SWAP_V3, SWAP_PANCAKE_V3, SYNC_V2, SYNC_U256, SWAP_V2];
+pub const TOPICS: [B256; 7] = [
+    SWAP_V3, SWAP_PANCAKE_V3, SYNC_V2, SYNC_U256, SWAP_V2, Mint::SIGNATURE_HASH, Burn::SIGNATURE_HASH,
+];
 
-/// The getLogs topic filter. The v4 topic is only fetched when the rival sampler is on,
-/// because v4 is heavy on some chains and the detector ignores it.
+/// Include the PoolManager events when v4 is enabled.
 pub fn log_topics(with_v4: bool) -> Vec<B256> {
     let mut t = TOPICS.to_vec();
     if with_v4 {
-        t.push(SWAP_V4);
+        t.extend([SWAP_V4, ModifyLiquidity::SIGNATURE_HASH]);
     }
     t
 }
@@ -39,7 +47,8 @@ pub fn log_topics(with_v4: bool) -> Vec<B256> {
 pub enum Update {
     /// Post-swap state of a concentrated-liquidity pool. `sender` is the address
     /// that called `swap` on the pool (a router or a bot contract).
-    Cl { sqrt_price_x96: f64, liquidity: f64, sender: Address },
+    Cl { sqrt_price_x96: f64, liquidity: u128, tick: i32, fee: Option<u32>, sender: Address },
+    Liquidity { lower: i32, upper: i32, delta: i128 },
     /// New reserves of a v2 pool.
     V2 { r0: f64, r1: f64 },
     /// Amounts of a v2 swap (emitted right after the Sync with the post-swap reserves).
@@ -76,45 +85,66 @@ fn word(data: &[u8], i: usize) -> Option<U256> {
     data.get(i * 32..(i + 1) * 32).map(U256::from_be_slice)
 }
 
+/// Signed ABI words must be sign-extended, including negative bitmap/tick indices.
+pub(crate) fn signed_net(word: &[u8]) -> Option<i128> {
+    let v = i128::from_be_bytes(word.get(16..32)?.try_into().ok()?);
+    word[..16].iter().all(|&b| b == if v < 0 { 0xff } else { 0 }).then_some(v)
+}
+
+fn signed_tick(word: &[u8]) -> Option<i32> {
+    let t = i32::try_from(signed_net(word)?).ok()?;
+    (-887272..=887272).contains(&t).then_some(t)
+}
+
 /// Decode one RPC log. Returns None for logs we don't track or that are malformed.
 pub fn decode(log: &Log) -> Option<PoolEvent> {
     let topics = log.topics();
     let t0 = *topics.first()?;
     let data = log.data().data.as_ref();
-    let update = if t0 == SWAP_V3 || t0 == SWAP_PANCAKE_V3 {
-        if topics.len() < 3 || data.len() < 5 * 32 {
+    let v4 = if t0 == SWAP_V4 || t0 == ModifyLiquidity::SIGNATURE_HASH {
+        Some((*topics.get(1)?, log.address()))
+    } else {
+        None
+    };
+    let update = if t0 == SWAP_V3 || t0 == SWAP_PANCAKE_V3 || t0 == SWAP_V4 {
+        if topics.len() < 3 {
             return None;
         }
-        let sender = Address::from_word(topics[1]);
+        let sender = Address::from_word(topics[if v4.is_some() { 2 } else { 1 }]);
+        let fee = if v4.is_some() {
+            let fee = u32::try_from(word(data, 5)?).ok()?;
+            if fee > 1_000_000 {
+                return None;
+            }
+            Some(fee)
+        } else {
+            None
+        };
         Update::Cl {
             sqrt_price_x96: u256_to_f64(word(data, 2)?),
-            liquidity: u256_to_f64(word(data, 3)?),
+            liquidity: u128::try_from(word(data, 3)?).ok()?,
+            tick: signed_tick(data.get(128..160)?)?,
+            fee,
             sender,
         }
+    } else if t0 == Mint::SIGNATURE_HASH || t0 == Burn::SIGNATURE_HASH {
+        let mint = t0 == Mint::SIGNATURE_HASH;
+        if data.len() < (3 + usize::from(mint)) * 32 { return None; }
+        let amount = i128::try_from(u128::try_from(word(data, usize::from(mint))?).ok()?).ok()?;
+        Update::Liquidity {
+            lower: signed_tick(topics.get(2)?.as_slice())?,
+            upper: signed_tick(topics.get(3)?.as_slice())?,
+            delta: if mint { amount } else { -amount },
+        }
+    } else if t0 == ModifyLiquidity::SIGNATURE_HASH {
+        if topics.len() < 3 || data.len() < 4 * 32 { return None; }
+        Update::Liquidity {
+            lower: signed_tick(data.get(..32)?)?,
+            upper: signed_tick(data.get(32..64)?)?,
+            delta: signed_net(data.get(64..96)?)?,
+        }
     } else if t0 == SYNC_V2 || t0 == SYNC_U256 {
-        if data.len() < 2 * 32 {
-            return None;
-        }
         Update::V2 { r0: u256_to_f64(word(data, 0)?), r1: u256_to_f64(word(data, 1)?) }
-    } else if t0 == SWAP_V4 {
-        // data: amount0, amount1, sqrtPriceX96, liquidity, tick, fee
-        if topics.len() < 3 || data.len() < 6 * 32 {
-            return None;
-        }
-        let id = topics[1];
-        return Some(PoolEvent {
-            block: log.block_number?,
-            tx_index: log.transaction_index?,
-            log_index: log.log_index?,
-            tx_hash: log.transaction_hash?,
-            pool: v4_pool_address(id),
-            update: Update::Cl {
-                sqrt_price_x96: u256_to_f64(word(data, 2)?),
-                liquidity: u256_to_f64(word(data, 3)?),
-                sender: Address::from_word(topics[2]),
-            },
-            v4: Some((id, log.address())),
-        });
     } else if t0 == SWAP_V2 {
         if data.len() < 4 * 32 {
             return None;
@@ -133,9 +163,9 @@ pub fn decode(log: &Log) -> Option<PoolEvent> {
         tx_index: log.transaction_index?,
         log_index: log.log_index?,
         tx_hash: log.transaction_hash?,
-        pool: log.address(),
+        pool: v4.map_or(log.address(), |(id, _)| v4_pool_address(id)),
         update,
-        v4: None,
+        v4,
     })
 }
 
@@ -193,13 +223,37 @@ mod tests {
         assert_eq!(ev.block, 7);
         assert_eq!(ev.tx_index, 3);
         match ev.update {
-            Update::Cl { sqrt_price_x96, liquidity, sender: s } => {
+            Update::Cl { sqrt_price_x96, liquidity, tick, fee, sender: s } => {
                 assert_eq!(sqrt_price_x96, 2f64.powi(96));
-                assert_eq!(liquidity, 123_456.0);
+                assert_eq!((liquidity, tick, fee), (123_456, 0, None));
                 assert_eq!(s, sender);
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn decodes_liquidity_changes_in_native_tick_order() {
+        let lower = B256::from(be(U256::MAX - U256::from(9)));
+        let upper = B256::from(be(U256::from(20)));
+        let amount = be(U256::from(123));
+        for (topic, delta) in [(Mint::SIGNATURE_HASH, 123), (Burn::SIGNATURE_HASH, -123)] {
+            let mut data = Vec::new();
+            if delta > 0 { data.extend_from_slice(&[0; 32]); }
+            data.extend_from_slice(&amount);
+            data.extend_from_slice(&[0; 64]);
+            let ev = decode(&mk_log(vec![topic, B256::ZERO, lower, upper], data)).unwrap();
+            assert_eq!(ev.update, Update::Liquidity { lower: -10, upper: 20, delta });
+            assert!(ev.v4.is_none());
+        }
+        let id = B256::repeat_byte(2);
+        let mut data = lower.as_slice().to_vec();
+        data.extend_from_slice(upper.as_slice());
+        data.extend_from_slice(&be(U256::MAX)); // signed delta -1
+        data.extend_from_slice(&[0; 32]);
+        let ev = decode(&mk_log(vec![ModifyLiquidity::SIGNATURE_HASH, id, B256::ZERO], data)).unwrap();
+        assert_eq!(ev.pool, v4_pool_address(id));
+        assert_eq!(ev.update, Update::Liquidity { lower: -10, upper: 20, delta: -1 });
     }
 
     #[test]
@@ -218,13 +272,13 @@ mod tests {
         let id = B256::repeat_byte(0x42);
         let sender: Address = "0x00000000000000000000000000000000000000bb".parse().unwrap();
         let mut data = Vec::new();
-        for w in [U256::from(1), U256::from(2), U256::from(1u128 << 96), U256::from(777u64), U256::ZERO, U256::from(500)] {
+        for w in [U256::from(1), U256::from(2), U256::from(1u128 << 96), U256::from(777u64), U256::MAX, U256::from(625)] {
             data.extend_from_slice(&be(w));
         }
         let ev = decode(&mk_log(vec![SWAP_V4, id, sender.into_word()], data)).unwrap();
         assert_eq!(ev.pool, v4_pool_address(id));
         assert_eq!(ev.v4.unwrap().0, id);
-        assert_eq!(ev.update, Update::Cl { sqrt_price_x96: 2f64.powi(96), liquidity: 777.0, sender });
+        assert_eq!(ev.update, Update::Cl { sqrt_price_x96: 2f64.powi(96), liquidity: 777, tick: -1, fee: Some(625), sender });
     }
 
     #[test]
